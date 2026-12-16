@@ -1,9 +1,10 @@
 //! Spectral-gain noise suppressor.
 //!
 //! STFT with N = 480 and hop = 240 (sqrt-Hann analysis and synthesis,
-//! overlap-add). A per-bin noise power estimate is learned while the gate is
-//! closed; each bin is attenuated by `max(1 - a * noise / |X|^2, floor)` and
-//! the gain is smoothed over time. Output is the input delayed by 480 samples.
+//! overlap-add). A per-bin noise power estimate is learned while
+//! `BlockContext::speech_present` is false; each bin is attenuated by
+//! `max(1 - a * noise / |X|^2, floor)`. The gain is smoothed over time,
+//! except that it rises at once in speech frames so onsets are not dulled. Output is the input delayed by 480 samples.
 
 use std::sync::Arc;
 
@@ -23,6 +24,9 @@ const NOISE_KEEP: f32 = 0.95;
 const NOISE_LEARN: f32 = 0.05;
 const GAIN_KEEP: f32 = 0.6;
 const GAIN_NEW: f32 = 0.4;
+/// Noise power and gain values below this are flushed to zero so long silent
+/// stretches do not leave denormals in the per-bin state.
+const DENORMAL_FLUSH: f32 = 1e-20;
 
 pub struct NoiseSuppressor {
     alpha: f32,
@@ -112,7 +116,7 @@ impl NoiseSuppressor {
     }
 
     /// Processes the frame ending at the newest input sample.
-    fn run_frame(&mut self, learn_noise: bool) {
+    fn run_frame(&mut self, speech: bool) {
         for i in 0..N {
             self.time_buf[i] = self.in_ring[(self.in_pos + i) % N] * self.window[i];
         }
@@ -126,11 +130,15 @@ impl NoiseSuppressor {
         for k in 0..BINS {
             let x = self.spectrum[k];
             let power = x.re * x.re + x.im * x.im;
-            if learn_noise {
-                self.noise[k] = NOISE_KEEP * self.noise[k] + NOISE_LEARN * power;
+            if !speech {
+                self.noise[k] = flush(NOISE_KEEP * self.noise[k] + NOISE_LEARN * power);
             }
             let g = (1.0 - self.alpha * self.noise[k] / (power + 1e-12)).max(self.floor);
-            self.gain[k] = GAIN_KEEP * self.gain[k] + GAIN_NEW * g;
+            self.gain[k] = if speech && g > self.gain[k] {
+                g
+            } else {
+                flush(GAIN_KEEP * self.gain[k] + GAIN_NEW * g)
+            };
             self.spectrum[k] = x * self.gain[k];
         }
         // The DC and Nyquist bins of a real signal have no imaginary part.
@@ -157,16 +165,24 @@ impl NoiseSuppressor {
     }
 }
 
+fn flush(x: f32) -> f32 {
+    if x.abs() < DENORMAL_FLUSH {
+        0.0
+    } else {
+        x
+    }
+}
+
 impl Stage for NoiseSuppressor {
     fn process(&mut self, block: &mut [f32], ctx: &mut BlockContext) {
-        let learn_noise = !ctx.gate_open;
+        let speech = ctx.speech_present;
         for s in block.iter_mut() {
             self.in_ring[self.in_pos] = *s;
             self.in_pos = (self.in_pos + 1) % N;
             self.hop_count += 1;
             if self.hop_count == HOP {
                 self.hop_count = 0;
-                self.run_frame(learn_noise);
+                self.run_frame(speech);
             }
             *s = self.pop_queue();
         }
@@ -210,11 +226,12 @@ mod tests {
         }
     }
 
-    fn run(ns: &mut NoiseSuppressor, input: &[f32], gate_open: bool, block: usize) -> Vec<f32> {
+    fn run(ns: &mut NoiseSuppressor, input: &[f32], speech: bool, block: usize) -> Vec<f32> {
         let mut out = input.to_vec();
         let mut ctx = BlockContext {
-            gate_open,
+            speech_present: speech,
             level_db: -120.0,
+            ..BlockContext::default()
         };
         for chunk in out.chunks_mut(block) {
             ns.process(chunk, &mut ctx);
@@ -277,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn denoise_preserves_tone_when_gate_open() {
+    fn denoise_preserves_tone_when_speech_present() {
         let mut ns = NoiseSuppressor::new(0.4);
         let learn = noise(96_000, -40.0, 42);
         run(&mut ns, &learn, false, 480);
@@ -297,5 +314,15 @@ mod tests {
         let e_out = band_energy(&out[a + 480..a + 480 + len], 900.0, 1100.0);
         let diff = 10.0 * (e_out / e_in).log10();
         assert!(diff.abs() <= 1.5, "tone band changed by {diff} dB");
+    }
+
+    #[test]
+    fn denoise_state_has_no_denormals_after_long_silence() {
+        let mut ns = NoiseSuppressor::new(0.4);
+        run(&mut ns, &noise(48_000, -40.0, 42), false, 480);
+        run(&mut ns, &vec![0.0; 20 * 48_000], false, 480);
+        let normal_or_zero = |x: &f32| *x == 0.0 || x.is_normal();
+        assert!(ns.noise.iter().all(normal_or_zero));
+        assert!(ns.gain.iter().all(normal_or_zero));
     }
 }
