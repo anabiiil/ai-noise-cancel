@@ -2,10 +2,10 @@
 //! holds, then ramps down to the range gain.
 //!
 //! The gate owns a [`Detector`] and runs it on the block it receives.
-//! Decisions update once per emitted detector level (every 1 ms); a decision
-//! is applied from the start of the 1 ms sub-block it was computed from, then
-//! the gain is ramped linearly per sample. There is no look-ahead buffer, so
-//! the stage has zero latency.
+//! Decisions update once per emitted detector level (every 1 ms) and take
+//! effect from the next sample; the gain is ramped linearly per sample. The
+//! output therefore does not depend on the block size, and the stage has zero
+//! latency.
 
 use crate::{db_to_lin, BlockContext, Detector, Stage};
 
@@ -22,6 +22,20 @@ pub struct GateParams {
     pub release_ms: f32,
     /// Closed-gate attenuation in dB (negative). `None` is a full mute.
     pub range_db: Option<f32>,
+}
+
+impl Default for GateParams {
+    /// Spec defaults; only `open_threshold_db` is a placeholder.
+    fn default() -> Self {
+        Self {
+            open_threshold_db: -30.0,
+            hysteresis_db: 4.0,
+            attack_ms: 2.0,
+            hold_ms: 200.0,
+            release_ms: 150.0,
+            range_db: None,
+        }
+    }
 }
 
 pub struct DistanceGate {
@@ -88,15 +102,15 @@ impl Stage for DistanceGate {
             let n = (block.len() - pos).min(SUB_BLOCK - self.phase);
             let chunk = &mut block[pos..pos + n];
 
+            // The detector sees the input; the decision it yields takes effect
+            // from the next sample, so the gain applied to these samples
+            // depends only on earlier levels and the output is independent of
+            // the block size.
             let mut level = None;
             self.detector.push(chunk, &mut |l| level = Some(l));
             self.phase += n;
             if self.phase == SUB_BLOCK {
                 self.phase = 0;
-            }
-            if let Some(l) = level {
-                self.last_level_db = l;
-                self.decide(l);
             }
 
             let target = if self.open { 1.0 } else { floor };
@@ -107,6 +121,11 @@ impl Stage for DistanceGate {
                     self.gain = (self.gain - down_step).max(target);
                 }
                 *s *= self.gain;
+            }
+
+            if let Some(l) = level {
+                self.last_level_db = l;
+                self.decide(l);
             }
             pos += n;
         }
@@ -139,11 +158,7 @@ mod tests {
     fn params() -> GateParams {
         GateParams {
             open_threshold_db: THR,
-            hysteresis_db: 4.0,
-            attack_ms: 5.0,
-            hold_ms: 200.0,
-            release_ms: 150.0,
-            range_db: None,
+            ..GateParams::default()
         }
     }
 
@@ -187,9 +202,7 @@ mod tests {
         let mut input = vec![0.0; ms(100.0)];
         let onset = input.len();
         input.extend(tone(THR + 6.0, 0, ms(200.0)));
-        let mut p = params();
-        p.attack_ms = 2.0;
-        let mut gate = DistanceGate::new(p);
+        let mut gate = DistanceGate::new(params());
         let out = run(&mut gate, &input);
         let g = gain_at(&input, &out, onset + ms(5.0), onset + ms(10.0));
         assert!(g >= 0.99, "gain {g}");
@@ -240,5 +253,45 @@ mod tests {
         let out = run(&mut gate, &input);
         let db = lin_to_db(rms(&out)) - lin_to_db(rms(&input));
         assert!((db + 20.0).abs() < 0.5, "closed gain {db} dB");
+    }
+
+    #[test]
+    fn gate_output_independent_of_block_size() {
+        // Bursts above threshold separated by silence, crossing open/close
+        // several times; the segments are not multiples of 48 samples.
+        let mut input = Vec::new();
+        for (db, len) in [
+            (-60.0, 1000),
+            (THR + 6.0, 3000),
+            (-60.0, 20_000),
+            (THR + 3.0, 5000),
+            (-60.0, 30_001),
+        ] {
+            let start = input.len();
+            input.extend(tone(db, start, len));
+        }
+        let mut p = params();
+        p.hold_ms = 20.0;
+        p.release_ms = 10.0;
+        let run_blocks = |size: usize| {
+            let mut gate = DistanceGate::new(p);
+            let mut out = input.clone();
+            let mut ctx = BlockContext::default();
+            for chunk in out.chunks_mut(size) {
+                gate.process(chunk, &mut ctx);
+            }
+            out
+        };
+        let (a, b) = (run_blocks(48), run_blocks(441));
+        let max_diff = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff <= 1e-4, "max diff {max_diff}");
+        // Sanity: the gate really did open and close.
+        assert!(
+            a.iter().any(|x| x.abs() > 0.05) && a[a.len() - 1000..].iter().all(|x| x.abs() < 1e-6)
+        );
     }
 }
