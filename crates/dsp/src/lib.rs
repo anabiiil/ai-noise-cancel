@@ -1,5 +1,12 @@
+pub mod calibration;
+pub mod detector;
 pub mod level;
 
+pub use calibration::{
+    estimate_distance_cm, measure_noise_floor_db, measure_speech_level_db, open_threshold_db,
+    Calibration, CalibrationError,
+};
+pub use detector::Detector;
 pub use level::{db_to_lin, lin_to_db, rms};
 
 pub const SAMPLE_RATE: u32 = 48_000;
