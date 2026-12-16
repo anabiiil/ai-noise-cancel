@@ -1,0 +1,23 @@
+[package]
+name = "anc-cli"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "anc_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "anc"
+path = "src/main.rs"
+
+[dependencies]
+anc-dsp = { path = "../dsp" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+hound = "3"
+rubato = "5"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
