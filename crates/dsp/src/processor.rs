@@ -69,8 +69,9 @@ pub struct Processor {
 
 impl Processor {
     /// Allocates every buffer; `process` never allocates afterwards.
-    /// Blocks of any length are accepted; work is done in pieces of at most
-    /// 1 ms, so the scratch buffer does not grow with `max_block`.
+    /// `max_block` is kept only for API compatibility: blocks of any length
+    /// are accepted, and work is done in pieces of at most 1 ms, so no
+    /// buffer depends on it.
     pub fn new(_max_block: usize) -> Self {
         let gate_params = GateParams::default();
         Self {
@@ -478,5 +479,29 @@ mod tests {
         // Sanity: the gate opened and closed.
         assert!(outs[0].iter().any(|x| x.abs() > 0.1));
         assert!(outs[0][ms(100)..ms(140)].iter().all(|x| *x == 0.0));
+    }
+
+    #[test]
+    fn speech_present_holds_about_100_ms() {
+        let mut p = calibrated();
+        p.set_calibration(
+            Some(Calibration {
+                level_db: -20.0,
+                ..low_cal()
+            }),
+            30.0,
+        );
+        p.set_mode(Mode::Normal);
+        let burst: Vec<f32> = noise(ms(200), 9).iter().map(|x| x * 0.5).collect();
+        run(&mut p, &burst, 48, |_, _| {});
+        assert!(p.ctx.speech_present);
+        // Silence after the burst: one reading per millisecond.
+        let mut present = Vec::new();
+        run(&mut p, &vec![0.0; ms(150)], 48, |p, _| {
+            present.push(p.ctx.speech_present)
+        });
+        let last = present.iter().rposition(|&x| x).expect("held");
+        // The 5 ms detector window plus the 100 ms hold.
+        assert!((100..=110).contains(&last), "held for {last} ms");
     }
 }

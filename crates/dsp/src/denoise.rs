@@ -4,7 +4,8 @@
 //! overlap-add). A per-bin noise power estimate is learned while
 //! `BlockContext::speech_present` is false; each bin is attenuated by
 //! `max(1 - a * noise / |X|^2, floor)`. The gain is smoothed over time,
-//! except that it rises at once in speech frames so onsets are not dulled. Output is the input delayed by 480 samples.
+//! except that it rises at once in speech frames so onsets are not dulled.
+//! Output is the input delayed by 480 samples.
 
 use std::sync::Arc;
 
@@ -324,5 +325,39 @@ mod tests {
         let normal_or_zero = |x: &f32| *x == 0.0 || x.is_normal();
         assert!(ns.noise.iter().all(normal_or_zero));
         assert!(ns.gain.iter().all(normal_or_zero));
+    }
+
+    fn tone(n: usize, db: f32) -> Vec<f32> {
+        let amp = crate::db_to_lin(db) * std::f32::consts::SQRT_2;
+        (0..n)
+            .map(|i| amp * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin())
+            .collect()
+    }
+
+    #[test]
+    fn denoise_speech_frames_do_not_learn_noise() {
+        let mut ns = NoiseSuppressor::new(0.4);
+        run(&mut ns, &noise(96_000, -40.0, 42), false, 480);
+        let learned = ns.noise.clone();
+        run(&mut ns, &tone(24_000, -10.0), true, 480);
+        assert_eq!(ns.noise, learned);
+    }
+
+    #[test]
+    fn denoise_gain_rises_at_once_in_speech_frames() {
+        // 1 kHz sits exactly on bin 10 (100 Hz per bin).
+        const K: usize = 10;
+        let mut ns = NoiseSuppressor::new(0.4);
+        // 96 000 samples is a whole number of hops, so the next HOP samples
+        // complete exactly one frame.
+        run(&mut ns, &noise(96_000, -40.0, 42), false, 480);
+        let before = ns.gain[K];
+        run(&mut ns, &tone(HOP, -10.0), true, HOP);
+        let smoothed = GAIN_KEEP * before + GAIN_NEW * 1.0;
+        assert!(
+            ns.gain[K] > 0.95 && ns.gain[K] > smoothed,
+            "gain {} (was {before}, smoothed would be <= {smoothed})",
+            ns.gain[K]
+        );
     }
 }
