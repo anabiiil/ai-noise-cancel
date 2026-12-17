@@ -4,7 +4,7 @@ use anc_dsp::Mode;
 use anc_engine::EngineStatus;
 use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
-use tauri::{AppHandle, Manager, Wry};
+use tauri::{AppHandle, Emitter, Manager, Wry};
 
 use crate::commands::{self, StateSnapshot};
 
@@ -17,6 +17,9 @@ const LABEL_OPEN: &str = "فتح النافذة";
 const LABEL_QUIT: &str = "خروج";
 const AUTO_BYPASSED: &str = "تم الإيقاف تلقائياً";
 const APP_NAME: &str = "AI Noise Cancel";
+
+/// Emitted when the main window is shown or hidden to the tray.
+pub const WINDOW_VISIBILITY: &str = "window-visibility";
 
 const ID_OFF: &str = "mode-off";
 const ID_NORMAL: &str = "mode-normal";
@@ -85,7 +88,14 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        emit_visibility(app, true);
     }
+}
+
+/// Tells the UI whether the main window is shown (the webview's own
+/// `visibilityState` is not reliable for a window hidden to the tray).
+pub fn emit_visibility(app: &AppHandle, visible: bool) {
+    let _ = app.emit(WINDOW_VISIBILITY, serde_json::json!({ "visible": visible }));
 }
 
 /// Sets the check marks, the Normal item's enabled state and the tooltip.

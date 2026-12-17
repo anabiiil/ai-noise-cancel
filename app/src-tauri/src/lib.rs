@@ -49,6 +49,7 @@ pub fn run() {
                 .with_handler(hotkey::on_shortcut)
                 .build(),
         )
+        .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .arg(AUTOSTART_ARG)
@@ -59,6 +60,7 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                tray::emit_visibility(window.app_handle(), false);
             }
         })
         .invoke_handler(tauri::generate_handler![

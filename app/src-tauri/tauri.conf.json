@@ -10,12 +10,14 @@
     "windows": [
       {
         "title": "AI Noise Cancel",
-        "width": 420,
+        "width": 900,
         "height": 640,
         "resizable": true,
         "fullscreen": false,
         "label": "main",
-        "visible": false
+        "visible": false,
+        "minWidth": 600,
+        "minHeight": 560
       }
     ],
     "security": {

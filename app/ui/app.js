@@ -64,6 +64,9 @@
   let nameOnlyDismissed = false;
   let refreshSeq = 0;
   let refreshTimer = null;
+  // Device choices not committed yet (preselected defaults, or a half-made
+  // choice on a fresh install). Only a committed (saved) value replaces them.
+  let draft = { input: null, output: null };
   let thresholdPreview = null; // dB while a slider drag previews the marker
   let meterData = null;
   let hotkeyCapturing = false;
@@ -144,9 +147,12 @@
     setText($('notice-text'), msg);
     box.hidden = false;
     clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => {
-      box.hidden = true;
-    }, 8000);
+    // Errors stay until dismissed; the "link copied" confirmation fades.
+    if (kind === 'info') {
+      noticeTimer = setTimeout(() => {
+        box.hidden = true;
+      }, 4000);
+    }
   }
 
   // ---------------------------------------------------------------- refresh
@@ -191,10 +197,8 @@
     if (screen === 'firstrun') renderFirstRun();
     if (screen === 'main') {
       renderMain();
-      startMeter();
-    } else {
-      stopMeter();
     }
+    updateMeterPolling();
   }
 
   function renderChip() {
@@ -245,6 +249,25 @@
   /** Same device: equal id, or (like the backend) equal name. */
   const sameDevice = (a, b) => a.id === b.id || a.name === b.name;
   const findDevice = (list, key) => (key ? list.find((d) => sameDevice(d.key, key)) || null : null);
+
+  /** The value shown in a picker: an uncommitted choice, else the saved one. */
+  function effectiveKey(kind) {
+    return draft[kind] || S.settings[kind] || null;
+  }
+
+  /** Fresh install: preselect (not apply) the default mic and the virtual mic. */
+  function preselectDevices() {
+    const st = S.settings;
+    if (!st.input && !draft.input) {
+      const ins = visibleInputs();
+      const pick = ins.find((d) => d.is_default) || ins[0];
+      if (pick) draft.input = pick.key;
+    }
+    if (!st.output && !draft.output) {
+      const pick = S.outputs.find((d) => d.is_virtual_mic);
+      if (pick) draft.output = pick.key;
+    }
+  }
 
   function fillDeviceSelect(sel, list, selectedKey, force) {
     const matched = findDevice(list, selectedKey);
@@ -310,15 +333,23 @@
     setText($('mode-hint'), hint);
 
     // devices
-    const inputs = visibleInputs();
-    fillDeviceSelect($('sel-input'), inputs, st.input, force);
-    fillDeviceSelect($('sel-output'), S.outputs, st.output, force);
-    const inInfo = findDevice(S.inputs, st.input);
-    renderChannels(inInfo, force);
+    if (st.input && st.output && !busy) draft = { input: null, output: null };
+    preselectDevices();
+    const inKey = effectiveKey('input');
+    const outKey = effectiveKey('output');
+    fillDeviceSelect($('sel-input'), visibleInputs(), inKey, force);
+    fillDeviceSelect($('sel-output'), S.outputs, outKey, force);
+    renderChannels(findDevice(S.inputs, inKey), force);
     $('sel-input').disabled = lock;
     $('sel-output').disabled = lock;
     $('sel-channel').disabled = lock;
-    setText($('devices-status'), busy === 'devices' ? STR.devices.switching : '');
+    const committed = !!(st.input && st.output);
+    $('btn-apply-devices').hidden = committed;
+    $('btn-apply-devices').disabled = lock || !(inKey && outKey);
+    setText(
+      $('devices-status'),
+      busy === 'devices' ? STR.devices.switching : committed ? '' : STR.devices.applyHint,
+    );
 
     // calibration
     renderCalibration();
@@ -332,7 +363,7 @@
     setText($('out-noise'), fmt(STR.tune.noiseValue, { n: num(Number(noise.value), 2) }));
     const range = $('sel-range');
     if (force || document.activeElement !== range) {
-      range.value = st.gate_range_db == null ? 'full' : String(Math.round(st.gate_range_db));
+      range.value = rangeOptionFor(st.gate_range_db);
     }
 
     // general
@@ -341,6 +372,14 @@
     if (force || document.activeElement !== login) login.checked = !!st.start_at_login;
 
     renderLatency();
+  }
+
+  /** Option value for a stored range; unexpected values snap to the nearest option. */
+  function rangeOptionFor(db) {
+    if (db == null || !Number.isFinite(db)) return 'full';
+    const options = [-60, -40, -20];
+    const best = options.reduce((p, c) => (Math.abs(c - db) < Math.abs(p - db) ? c : p));
+    return String(best);
   }
 
   function renderChannels(inInfo, force) {
@@ -387,7 +426,7 @@
     $('btn-nameonly-redo').disabled = lock;
     $('btn-nameonly-keep').disabled = lock;
 
-    const hasEngine = statusKind() !== 'Stopped';
+    const hasEngine = statusKind() === 'Running' || statusKind() === 'AutoBypassed';
     $('btn-cal-silence').disabled = lock || !hasEngine;
     $('btn-cal-speech').disabled = lock || !hasEngine || !silenceDone;
     $('cal-distance').disabled = lock;
@@ -521,8 +560,41 @@
   let meterInFlight = false;
   const meterCache = {};
 
+  // Window visibility. `tauriVisible` comes from Tauri (the `window-visibility`
+  // event emitted by the Rust show/hide paths, plus `isVisible()`); it is null
+  // until known. The webview's own visibilityState is only a fallback, because
+  // a window hidden to the tray may not fire visibilitychange.
+  let tauriVisible = null;
+
+  function windowShown() {
+    if (tauriVisible === false) return false;
+    return tauriVisible === true || document.visibilityState === 'visible';
+  }
+
+  function updateMeterPolling() {
+    const want = windowShown() && !!S && !$('screen-main').hidden;
+    if (want) startMeter();
+    else stopMeter();
+  }
+
+  function setTauriVisible(v) {
+    const was = windowShown();
+    tauriVisible = v;
+    updateMeterPolling();
+    if (!was && windowShown()) scheduleRefresh();
+  }
+
+  async function queryTauriVisible() {
+    try {
+      const w = tauri.window && tauri.window.getCurrentWindow();
+      if (w) setTauriVisible(await w.isVisible());
+    } catch (_) {
+      /* keep the last known value */
+    }
+  }
+
   function startMeter() {
-    if (meterTimer || document.visibilityState !== 'visible') return;
+    if (meterTimer) return;
     meterTimer = setInterval(pollMeter, 50);
     pollMeter();
   }
@@ -532,16 +604,30 @@
     meterTimer = null;
   }
 
+  const METER_TIMEOUT_MS = 1000;
+  let meterToken = 0;
+
   async function pollMeter() {
     if (meterInFlight || !S || $('screen-main').hidden) return;
+    if (!windowShown()) {
+      stopMeter();
+      return;
+    }
     meterInFlight = true;
+    const token = ++meterToken;
+    // A hung invoke must not stop the meter for good: give up after a second.
+    const release = setTimeout(() => {
+      if (token === meterToken) meterInFlight = false;
+    }, METER_TIMEOUT_MS);
     try {
-      meterData = await invoke('get_meter');
+      const m = await invoke('get_meter');
+      meterData = m;
       drawMeter();
     } catch (_) {
       // transient; the next tick retries
     } finally {
-      meterInFlight = false;
+      clearTimeout(release);
+      if (token === meterToken) meterInFlight = false;
     }
   }
 
@@ -610,16 +696,17 @@
     }
   }
 
-  function findKey(list, saved, id) {
+  function findKey(list, current, id) {
     const hit = list.find((d) => d.key.id === id);
     if (hit) return hit.key;
-    return saved && saved.id === id ? saved : null;
+    return current && current.id === id ? current : null;
   }
 
+  /** Commits the shown choices with set_devices (explicit user action). */
   async function applyDevices(inputChanged) {
     if (locked() || !S) return;
-    const inKey = findKey(S.inputs, S.settings.input, $('sel-input').value);
-    const outKey = findKey(S.outputs, S.settings.output, $('sel-output').value);
+    const inKey = effectiveKey('input');
+    const outKey = effectiveKey('output');
     if (!inKey || !outKey) return;
     const ch = $('sel-channel').value;
     busy = 'devices';
@@ -636,6 +723,9 @@
       }),
     );
     busy = null;
+    // A committed choice replaces the draft; after a failure on an already
+    // configured setup, fall back to the saved values.
+    if (ok || (S && S.settings.input && S.settings.output)) draft = { input: null, output: null };
     if (S) renderMain(!ok);
   }
 
@@ -738,15 +828,13 @@
   }
 
   async function openOrCopyLink(url) {
-    // No opener plugin is installed; fall back to copying the address.
-    const opener = tauri.opener;
-    if (opener && typeof opener.openUrl === 'function') {
-      try {
-        await opener.openUrl(url);
-        return;
-      } catch (_) {
-        /* fall through to copy */
-      }
+    // The opener plugin is scoped to the two setup URLs; anything else (or a
+    // failure) falls back to copying the address.
+    try {
+      await invoke('plugin:opener|open_url', { url });
+      return;
+    } catch (_) {
+      /* fall through to copy */
     }
     try {
       await copyText(url);
@@ -758,10 +846,14 @@
 
   function bindEvents() {
     document.querySelectorAll('a.ext').forEach((a) => {
-      a.addEventListener('click', (e) => {
+      // click covers plain and ctrl/cmd-click; auxclick covers the middle button.
+      // Both must never navigate the app window itself.
+      const open = (e) => {
         e.preventDefault();
         openOrCopyLink(a.href);
-      });
+      };
+      a.addEventListener('click', open);
+      a.addEventListener('auxclick', open);
     });
     document.querySelectorAll('[data-copy]').forEach((b) => {
       b.addEventListener('click', () => openOrCopyLink($(b.getAttribute('data-copy')).href));
@@ -801,10 +893,17 @@
     // Devices.
     ['sel-input', 'sel-output', 'sel-channel'].forEach((id) => {
       $(id).addEventListener('change', () => {
-        if (id === 'sel-input') $('sel-channel').dataset.sig = '';
+        if (id === 'sel-input') {
+          $('sel-channel').dataset.sig = '';
+          draft.input = findKey(visibleInputs(), effectiveKey('input'), $('sel-input').value);
+        } else if (id === 'sel-output') {
+          draft.output = findKey(S.outputs, effectiveKey('output'), $('sel-output').value);
+        }
+        // Changing a picker applies the choice once both are known.
         applyDevices(id === 'sel-input');
       });
     });
+    $('btn-apply-devices').addEventListener('click', () => applyDevices(false));
 
     // Calibration.
     $('btn-cal-silence').addEventListener('click', calibrateSilence);
@@ -867,12 +966,9 @@
 
     // Visibility: poll the meter only while the window can be seen.
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') {
-        refresh();
-        if (S && currentScreen() === 'main') startMeter();
-      } else {
-        stopMeter();
-      }
+      if (document.visibilityState === 'visible') refresh();
+      updateMeterPolling();
+      queryTauriVisible();
     });
     window.addEventListener('focus', scheduleRefresh);
   }
@@ -885,10 +981,21 @@
       if (p && typeof p.normal_available === 'boolean') normalAvailable = p.normal_available;
       scheduleRefresh();
     });
+    await tauri.event.listen('window-visibility', (e) => {
+      const p = e && e.payload;
+      if (p && typeof p.visible === 'boolean') setTauriVisible(p.visible);
+    });
+    try {
+      const w = tauri.window && tauri.window.getCurrentWindow();
+      if (w) await w.onFocusChanged(queryTauriVisible);
+    } catch (_) {
+      /* window API unavailable: the Rust event and visibilityState still work */
+    }
+    await queryTauriVisible();
     await refresh();
     // Latency and hot-plugged devices: a slow refresh while the window is visible.
     setInterval(() => {
-      if (document.visibilityState === 'visible' && !busy && !hotkeyCapturing) refresh();
+      if (windowShown() && !busy && !hotkeyCapturing) refresh();
     }, 10000);
   }
 

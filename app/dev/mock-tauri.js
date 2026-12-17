@@ -10,11 +10,12 @@
     channels,
     sample_rate: 48000,
     is_virtual_mic: false,
+    is_default: false,
     ...extra,
   });
   const inputs = [
     dev('in-mbp', 'MacBook Pro Microphone', 1),
-    dev('in-usb', 'USB Audio Interface (Scarlett 2i2)', 2),
+    dev('in-usb', 'USB Audio Interface (Scarlett 2i2)', 2, { is_default: true }),
     dev('in-bh', 'BlackHole 2ch', 2, { is_virtual_mic: true }),
   ];
   const outputs = [
@@ -56,6 +57,17 @@
       state.settings.output = null;
       state.status = 'Stopped';
       state.mode = 'Off';
+      state.latency_ms = 0;
+      break;
+    case 'fresh':
+      // Fresh install: nothing saved, engine not started; the UI preselects the
+      // default mic (the USB interface here) and the virtual mic.
+      state.settings.input = null;
+      state.settings.output = null;
+      state.settings.calibrations = [];
+      state.calibration = { kind: 'none' };
+      state.mode = 'Off';
+      state.status = 'Stopped';
       state.latency_ms = 0;
       break;
     case 'firstrun':
@@ -127,14 +139,35 @@
     return { level_db: level, threshold_db: thr, gate_open: open, distance_cm: dist };
   }
 
+  // window.__mock.setVisible(false) simulates hiding the window to the tray.
+  const visListeners = [];
+  window.__mock = {
+    visible: true,
+    openedUrls: [],
+    setVisible(v) {
+      this.visible = v;
+      listeners2['window-visibility'].forEach((fn) => fn({ payload: { visible: v } }));
+    },
+    meterCalls: 0,
+  };
+  const listeners2 = { 'window-visibility': visListeners };
+
   const handlers = {
     get_state: () => clone(state),
-    get_meter: () => meter(),
+    get_meter: () => {
+      window.__mock.meterCalls++;
+      return meter();
+    },
+    'plugin:opener|open_url': async ({ url }) => {
+      window.__mock.openedUrls.push(url);
+      return null;
+    },
     set_devices: async ({ input, output, inputChannel }) => {
       await sleep(600);
       state.settings.input = input;
       state.settings.output = output;
       state.settings.input_channel = inputChannel;
+      state.latency_ms = 11.4;
       state.status = 'Running';
       emit();
       return null;
@@ -195,8 +228,15 @@
     event: {
       listen: async (name, fn) => {
         if (name === 'state-changed') listeners.push(fn);
+        if (name === 'window-visibility') visListeners.push(fn);
         return () => {};
       },
+    },
+    window: {
+      getCurrentWindow: () => ({
+        isVisible: async () => window.__mock.visible,
+        onFocusChanged: async () => () => {},
+      }),
     },
   };
 

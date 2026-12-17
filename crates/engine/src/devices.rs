@@ -17,6 +17,8 @@ pub struct DeviceInfo {
     pub channels: u16,
     pub sample_rate: u32,
     pub is_virtual_mic: bool,
+    /// True for the system default device of its kind (input or output).
+    pub is_default: bool,
 }
 
 /// True for the supported virtual mics: macOS BlackHole, Windows VB-Cable
@@ -59,29 +61,43 @@ fn info_of(device: &cpal::Device, input: bool) -> Option<DeviceInfo> {
     .ok()?;
     Some(DeviceInfo {
         is_virtual_mic: is_virtual_mic_name(&key.name),
+        is_default: false,
         key,
         channels: cfg.channels(),
         sample_rate: cfg.sample_rate(),
     })
 }
 
+/// Sets `is_default` on the entry whose key equals `default`, if any.
+fn mark_default(list: &mut [DeviceInfo], default: Option<&DeviceKey>) {
+    for d in list.iter_mut() {
+        d.is_default = default == Some(&d.key);
+    }
+}
+
 /// Input devices on the default host. Devices whose queries fail are skipped;
 /// an enumeration failure yields an empty list.
 pub fn list_inputs() -> Vec<DeviceInfo> {
     let host = cpal::default_host();
-    match host.input_devices() {
+    let mut list: Vec<DeviceInfo> = match host.input_devices() {
         Ok(devs) => devs.filter_map(|d| info_of(&d, true)).collect(),
         Err(_) => Vec::new(),
-    }
+    };
+    let default = host.default_input_device().and_then(|d| key_of(&d));
+    mark_default(&mut list, default.as_ref());
+    list
 }
 
 /// Output devices on the default host; same failure handling as [`list_inputs`].
 pub fn list_outputs() -> Vec<DeviceInfo> {
     let host = cpal::default_host();
-    match host.output_devices() {
+    let mut list: Vec<DeviceInfo> = match host.output_devices() {
         Ok(devs) => devs.filter_map(|d| info_of(&d, false)).collect(),
         Err(_) => Vec::new(),
-    }
+    };
+    let default = host.default_output_device().and_then(|d| key_of(&d));
+    mark_default(&mut list, default.as_ref());
+    list
 }
 
 #[cfg(test)]
@@ -109,6 +125,30 @@ mod tests {
         let k = make_key(Some("x".into()), None).unwrap();
         assert_eq!((k.id.as_str(), k.name.as_str()), ("x", "x"));
         assert!(make_key(None, None).is_none());
+    }
+
+    fn info(id: &str) -> DeviceInfo {
+        DeviceInfo {
+            key: DeviceKey {
+                id: id.into(),
+                name: id.into(),
+            },
+            channels: 1,
+            sample_rate: 48_000,
+            is_virtual_mic: false,
+            is_default: true, // must be overwritten
+        }
+    }
+
+    #[test]
+    fn mark_default_flags_only_the_matching_device() {
+        let mut list = vec![info("a"), info("b"), info("c")];
+        let b = list[1].key.clone();
+        mark_default(&mut list, Some(&b));
+        let flags: Vec<bool> = list.iter().map(|d| d.is_default).collect();
+        assert_eq!(flags, [false, true, false]);
+        mark_default(&mut list, None);
+        assert!(list.iter().all(|d| !d.is_default));
     }
 
     /// Needs real audio hardware; run with `--ignored`.
