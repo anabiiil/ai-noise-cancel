@@ -1,0 +1,451 @@
+use anc_dsp::{Calibration, Mode};
+use anc_engine::DeviceKey;
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const DEFAULT_MAX_DISTANCE_CM: f32 = 30.0;
+const MIN_MAX_DISTANCE_CM: f32 = 5.0;
+const MAX_MAX_DISTANCE_CM: f32 = 150.0;
+const DEFAULT_NOISE_STRENGTH: f32 = 0.4;
+const MIN_GATE_RANGE_DB: f32 = -60.0;
+const MAX_GATE_RANGE_DB: f32 = -20.0;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub version: u32,
+    pub input: Option<DeviceKey>,
+    pub output: Option<DeviceKey>,
+    pub input_channel: Option<usize>,
+    pub max_distance_cm: f32,
+    pub noise_strength: f32,
+    pub gate_range_db: Option<f32>,
+    pub hotkey: String,
+    pub last_active_mode: Mode,
+    pub start_at_login: bool,
+    pub first_run_done: bool,
+    pub calibrations: Vec<StoredCalibration>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredCalibration {
+    pub device: DeviceKey,
+    pub cal: Calibration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CalibrationMatch {
+    Exact(Calibration),
+    NameOnly(Calibration),
+    None,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            input: None,
+            output: None,
+            input_channel: None,
+            max_distance_cm: DEFAULT_MAX_DISTANCE_CM,
+            noise_strength: DEFAULT_NOISE_STRENGTH,
+            gate_range_db: None,
+            hotkey: "CommandOrControl+Alt+N".to_string(),
+            last_active_mode: Mode::Normal,
+            start_at_login: false,
+            first_run_done: false,
+            calibrations: Vec::new(),
+        }
+    }
+}
+
+/// Picks the stored calibration for `device`: an equal id wins; otherwise a
+/// calibration is used only when exactly one stored entry has the same name.
+pub fn match_calibration(s: &Settings, device: &DeviceKey) -> CalibrationMatch {
+    if let Some(c) = s.calibrations.iter().find(|c| c.device.id == device.id) {
+        return CalibrationMatch::Exact(c.cal);
+    }
+    let mut same_name = s
+        .calibrations
+        .iter()
+        .filter(|c| c.device.name == device.name);
+    match (same_name.next(), same_name.next()) {
+        (Some(c), None) => CalibrationMatch::NameOnly(c.cal),
+        _ => CalibrationMatch::None,
+    }
+}
+
+/// Stores `cal` for `device`, replacing any entry with the same id.
+pub fn upsert_calibration(s: &mut Settings, device: DeviceKey, cal: Calibration) {
+    match s.calibrations.iter_mut().find(|c| c.device.id == device.id) {
+        Some(existing) => *existing = StoredCalibration { device, cal },
+        None => s.calibrations.push(StoredCalibration { device, cal }),
+    }
+}
+
+/// Clamps out-of-range values and drops unusable calibrations, so a
+/// hand-edited or damaged file can never feed bad numbers to the engine.
+fn sanitize(mut s: Settings) -> Settings {
+    s.max_distance_cm = if s.max_distance_cm.is_finite() {
+        s.max_distance_cm
+            .clamp(MIN_MAX_DISTANCE_CM, MAX_MAX_DISTANCE_CM)
+    } else {
+        DEFAULT_MAX_DISTANCE_CM
+    };
+    s.noise_strength = if s.noise_strength.is_finite() {
+        s.noise_strength.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_NOISE_STRENGTH
+    };
+    s.gate_range_db = s
+        .gate_range_db
+        .filter(|db| db.is_finite() && (MIN_GATE_RANGE_DB..=MAX_GATE_RANGE_DB).contains(db));
+    s.calibrations.retain(|c| {
+        c.cal.level_db.is_finite()
+            && c.cal.noise_floor_db.is_finite()
+            && c.cal.distance_cm.is_finite()
+            && c.cal.distance_cm > 0.0
+    });
+    s
+}
+
+fn unix_ts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Moves an unreadable settings file aside so it is never silently lost.
+fn back_up_corrupt(path: &Path) {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return;
+    };
+    let ts = unix_ts();
+    for n in 0..100u32 {
+        let suffix = if n == 0 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let backup = path.with_file_name(format!("{name}.bak-{ts}{suffix}"));
+        if !backup.exists() {
+            let _ = std::fs::rename(path, backup);
+            return;
+        }
+    }
+}
+
+/// Loads settings. Never fails: a missing or unreadable file gives defaults,
+/// and a corrupt file is renamed to `settings.json.bak-<unix-ts>` first.
+pub fn load(path: &Path) -> Settings {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return Settings::default(),
+    };
+    match serde_json::from_slice::<Settings>(&bytes) {
+        Ok(s) => sanitize(s),
+        Err(_) => {
+            back_up_corrupt(path);
+            Settings::default()
+        }
+    }
+}
+
+/// Writes a temp file next to `path`, then renames it into place.
+pub fn save(s: &Settings, path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let json = serde_json::to_vec_pretty(s).map_err(io::Error::other)?;
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+pub fn settings_path() -> PathBuf {
+    match ProjectDirs::from("", "", "ai-noise-cancel") {
+        Some(dirs) => dirs.config_dir().join("settings.json"),
+        None => PathBuf::from("settings.json"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(id: &str, name: &str) -> DeviceKey {
+        DeviceKey {
+            id: id.into(),
+            name: name.into(),
+        }
+    }
+
+    fn cal(level_db: f32) -> Calibration {
+        Calibration {
+            level_db,
+            distance_cm: 15.0,
+            noise_floor_db: -70.0,
+        }
+    }
+
+    fn tmp() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn defaults_match_spec() {
+        let s = Settings::default();
+        assert_eq!(s.version, 1);
+        assert!(s.input.is_none() && s.output.is_none() && s.input_channel.is_none());
+        assert_eq!(s.max_distance_cm, 30.0);
+        assert_eq!(s.noise_strength, 0.4);
+        assert_eq!(s.gate_range_db, None);
+        assert_eq!(s.hotkey, "CommandOrControl+Alt+N");
+        assert_eq!(s.last_active_mode, Mode::Normal);
+        assert!(!s.start_at_login);
+        assert!(!s.first_run_done);
+        assert!(s.calibrations.is_empty());
+    }
+
+    #[test]
+    fn match_exact_by_id() {
+        let mut s = Settings::default();
+        upsert_calibration(&mut s, key("a", "Mic"), cal(-30.0));
+        upsert_calibration(&mut s, key("b", "Other"), cal(-20.0));
+        assert_eq!(
+            match_calibration(&s, &key("a", "Mic")),
+            CalibrationMatch::Exact(cal(-30.0))
+        );
+        // id equal wins even if the name changed
+        assert_eq!(
+            match_calibration(&s, &key("a", "Renamed")),
+            CalibrationMatch::Exact(cal(-30.0))
+        );
+    }
+
+    #[test]
+    fn match_name_only_when_id_changed() {
+        let mut s = Settings::default();
+        upsert_calibration(&mut s, key("a", "Mic"), cal(-30.0));
+        assert_eq!(
+            match_calibration(&s, &key("z", "Mic")),
+            CalibrationMatch::NameOnly(cal(-30.0))
+        );
+        assert_eq!(
+            match_calibration(&s, &key("z", "Nope")),
+            CalibrationMatch::None
+        );
+    }
+
+    #[test]
+    fn ambiguous_names_match_none() {
+        let mut s = Settings::default();
+        upsert_calibration(&mut s, key("a", "Mic"), cal(-30.0));
+        upsert_calibration(&mut s, key("b", "Mic"), cal(-25.0));
+        assert_eq!(
+            match_calibration(&s, &key("z", "Mic")),
+            CalibrationMatch::None
+        );
+        // an exact id match still resolves
+        assert_eq!(
+            match_calibration(&s, &key("b", "Mic")),
+            CalibrationMatch::Exact(cal(-25.0))
+        );
+    }
+
+    #[test]
+    fn upsert_replaces_same_id() {
+        let mut s = Settings::default();
+        upsert_calibration(&mut s, key("a", "Mic"), cal(-30.0));
+        upsert_calibration(&mut s, key("a", "Mic (new name)"), cal(-22.0));
+        assert_eq!(s.calibrations.len(), 1);
+        assert_eq!(s.calibrations[0].cal, cal(-22.0));
+        assert_eq!(s.calibrations[0].device.name, "Mic (new name)");
+    }
+
+    #[test]
+    fn save_then_load_round_trips() {
+        let dir = tmp();
+        let path = dir.path().join("nested").join("settings.json");
+        let mut s = Settings {
+            input: Some(key("a", "Mic")),
+            output: Some(key("o", "BlackHole 2ch")),
+            input_channel: Some(1),
+            max_distance_cm: 60.0,
+            noise_strength: 0.7,
+            gate_range_db: Some(-40.0),
+            hotkey: "Ctrl+Shift+M".into(),
+            last_active_mode: Mode::Off,
+            start_at_login: true,
+            first_run_done: true,
+            ..Settings::default()
+        };
+        upsert_calibration(&mut s, key("a", "Mic"), cal(-30.0));
+        save(&s, &path).unwrap();
+        let back = load(&path);
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&s).unwrap()
+        );
+        // no temp file left behind
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["settings.json".to_string()]);
+    }
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let dir = tmp();
+        let s = load(&dir.path().join("settings.json"));
+        assert_eq!(
+            serde_json::to_value(&s).unwrap(),
+            serde_json::to_value(Settings::default()).unwrap()
+        );
+    }
+
+    #[test]
+    fn corrupt_settings_file_falls_back_to_defaults() {
+        let dir = tmp();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let s = load(&path);
+        assert_eq!(
+            serde_json::to_value(&s).unwrap(),
+            serde_json::to_value(Settings::default()).unwrap()
+        );
+        assert!(!path.exists());
+        let baks: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("settings.json.bak-"))
+            .collect();
+        assert_eq!(baks.len(), 1);
+        let content = std::fs::read_to_string(dir.path().join(&baks[0])).unwrap();
+        assert_eq!(content, "{not json");
+    }
+
+    #[test]
+    fn unknown_fields_and_missing_fields_tolerated() {
+        let dir = tmp();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"version":1,"max_distance_cm":50,"future":true}"#).unwrap();
+        let s = load(&path);
+        assert_eq!(s.max_distance_cm, 50.0);
+        let d = Settings::default();
+        assert_eq!(s.noise_strength, d.noise_strength);
+        assert_eq!(s.hotkey, d.hotkey);
+        assert_eq!(s.last_active_mode, d.last_active_mode);
+        assert!(s.calibrations.is_empty());
+        assert!(path.exists(), "a loadable file must not be renamed");
+    }
+
+    #[test]
+    fn invalid_values_are_sanitized_on_load() {
+        let dir = tmp();
+        let path = dir.path().join("settings.json");
+        let write = |json: &str| std::fs::write(&path, json).unwrap();
+
+        write(r#"{"max_distance_cm":1000,"noise_strength":5,"gate_range_db":-5}"#);
+        let s = load(&path);
+        assert_eq!(s.max_distance_cm, 150.0);
+        assert_eq!(s.noise_strength, 1.0);
+        assert_eq!(s.gate_range_db, None);
+
+        write(r#"{"max_distance_cm":0.5,"noise_strength":-2,"gate_range_db":-80}"#);
+        let s = load(&path);
+        assert_eq!(s.max_distance_cm, 5.0);
+        assert_eq!(s.noise_strength, 0.0);
+        assert_eq!(s.gate_range_db, None);
+
+        write(r#"{"max_distance_cm":80,"noise_strength":0.5,"gate_range_db":-35}"#);
+        let s = load(&path);
+        assert_eq!(
+            (s.max_distance_cm, s.noise_strength, s.gate_range_db),
+            (80.0, 0.5, Some(-35.0))
+        );
+
+        // serde_json cannot parse NaN literals, so test the sanitizer directly
+        let s = Settings {
+            max_distance_cm: f32::NAN,
+            noise_strength: f32::INFINITY,
+            gate_range_db: Some(f32::NAN),
+            calibrations: vec![
+                StoredCalibration {
+                    device: key("ok", "Ok"),
+                    cal: cal(-30.0),
+                },
+                StoredCalibration {
+                    device: key("nan", "Nan"),
+                    cal: cal(f32::NAN),
+                },
+                StoredCalibration {
+                    device: key("dist0", "D0"),
+                    cal: Calibration {
+                        level_db: -30.0,
+                        distance_cm: 0.0,
+                        noise_floor_db: -70.0,
+                    },
+                },
+                StoredCalibration {
+                    device: key("distneg", "Dn"),
+                    cal: Calibration {
+                        level_db: -30.0,
+                        distance_cm: -5.0,
+                        noise_floor_db: -70.0,
+                    },
+                },
+                StoredCalibration {
+                    device: key("floor", "F"),
+                    cal: Calibration {
+                        level_db: -30.0,
+                        distance_cm: 15.0,
+                        noise_floor_db: f32::NEG_INFINITY,
+                    },
+                },
+            ],
+            ..Settings::default()
+        };
+        let s = sanitize(s);
+        assert_eq!(s.max_distance_cm, 30.0);
+        assert_eq!(s.noise_strength, 0.4);
+        assert_eq!(s.gate_range_db, None);
+        assert_eq!(s.calibrations.len(), 1);
+        assert_eq!(s.calibrations[0].device.id, "ok");
+
+        // invalid calibrations are dropped when loading from a file too
+        write(
+            r#"{"calibrations":[
+            {"device":{"id":"a","name":"A"},"cal":{"level_db":-30,"distance_cm":15,"noise_floor_db":-70}},
+            {"device":{"id":"b","name":"B"},"cal":{"level_db":-30,"distance_cm":0,"noise_floor_db":-70}}]}"#,
+        );
+        let s = load(&path);
+        assert_eq!(s.calibrations.len(), 1);
+        assert_eq!(s.calibrations[0].device.id, "a");
+    }
+
+    #[test]
+    fn wrong_typed_json_is_treated_as_corrupt() {
+        let dir = tmp();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"max_distance_cm":"far"}"#).unwrap();
+        let s = load(&path);
+        assert_eq!(s.max_distance_cm, 30.0);
+        assert!(!path.exists());
+    }
+}
