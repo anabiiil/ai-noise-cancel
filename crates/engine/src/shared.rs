@@ -326,7 +326,7 @@ mod tests {
         assert_eq!(last, 0);
         let mut check = |p: &SharedParams| {
             let g = p.generation();
-            assert!(g > last && g % 2 == 0);
+            assert!(g > last && g.is_multiple_of(2));
             assert_eq!(p.snapshot().unwrap().generation, g);
             last = g;
         };
