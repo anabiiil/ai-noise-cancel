@@ -56,9 +56,10 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(true)
         .tooltip(tooltip(Mode::Off, &EngineStatus::Stopped))
         .on_menu_event(on_menu_event);
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
+    builder = builder.icon(match app.default_window_icon() {
+        Some(icon) => icon.clone(),
+        None => tauri::include_image!("icons/32x32.png"),
+    });
     let icon = builder.build(app)?;
     app.manage(Tray { off, normal, icon });
     Ok(())
@@ -95,7 +96,7 @@ pub fn refresh(app: &AppHandle, snap: &StateSnapshot) {
     };
     let _ = tray.off.set_checked(snap.mode == Mode::Off);
     let _ = tray.normal.set_checked(snap.mode == Mode::Normal);
-    let _ = tray.normal.set_enabled(snap.calibrated);
+    let _ = tray.normal.set_enabled(snap.normal_available);
     let _ = tray
         .icon
         .set_tooltip(Some(tooltip(snap.mode, &snap.status)));

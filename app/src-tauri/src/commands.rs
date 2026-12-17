@@ -57,8 +57,10 @@ pub struct AppInner {
     pub params: Arc<SharedParams>,
     /// Noise floor from `calibrate_silence`, waiting for `calibrate_speech`.
     pub pending_floor_db: Option<f32>,
-    /// True while a calibration capture runs; device changes are refused.
-    pub capturing: bool,
+    /// True while a calibration capture or an engine (re)start runs; each
+    /// refuses to begin while the other is in progress. Cleared by
+    /// [`BusyGuard`].
+    pub busy: bool,
     pub hotkey_active: bool,
 }
 
@@ -81,6 +83,19 @@ pub struct StateSnapshot {
     pub mode: Mode,
     pub status: EngineStatus,
     pub calibrated: bool,
+    /// Normal can be switched on now: calibrated and an engine is running.
+    pub normal_available: bool,
+}
+
+/// Clears [`AppInner::busy`] when dropped, also during a panic. Create it
+/// after the statement that set `busy` and before any later lock guard in
+/// the same scope, so it drops after that guard (no self-deadlock).
+struct BusyGuard<'a>(&'a AppHandle);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        shared(self.0).lock().busy = false;
+    }
 }
 
 impl AppInner {
@@ -92,7 +107,7 @@ impl AppInner {
             engine: None,
             params: Arc::new(SharedParams::new()),
             pending_floor_db: None,
-            capturing: false,
+            busy: false,
             hotkey_active: false,
         };
         inner.push_params();
@@ -148,23 +163,56 @@ impl AppInner {
             .map_or(EngineStatus::Stopped, |e| e.status())
     }
 
+    /// True when an engine exists and has started (any status but Stopped).
+    pub fn engine_ready(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|e| e.status() != EngineStatus::Stopped)
+    }
+
     pub fn snapshot(&self) -> StateSnapshot {
+        let calibrated = self.calibrated();
         StateSnapshot {
             mode: self.params.mode(),
             status: self.status(),
-            calibrated: self.calibrated(),
+            calibrated,
+            normal_available: calibrated && self.engine_ready(),
         }
     }
 
-    /// Normal needs a calibration and ends any auto-bypass (the engine's
-    /// latch would otherwise keep the audio bypassed). Switching to Normal
-    /// remembers it as the last active mode.
     pub fn set_mode(&mut self, mode: Mode) -> Result<(), String> {
+        let ready = self.engine_ready();
+        self.set_mode_with(mode, ready)
+    }
+
+    /// Off ↔ last active mode. Stays Off when Normal is not available.
+    pub fn toggle(&mut self) -> Result<(), String> {
+        let ready = self.engine_ready();
+        self.toggle_with(ready)
+    }
+
+    fn toggle_with(&mut self, engine_ready: bool) -> Result<(), String> {
+        let next = next_mode(
+            self.params.mode(),
+            self.settings.last_active_mode,
+            self.calibrated() && engine_ready,
+        );
+        self.set_mode_with(next, engine_ready)
+    }
+
+    /// Normal needs a calibration and a running engine, and ends any
+    /// auto-bypass (the engine's latch would otherwise keep the audio
+    /// bypassed). Switching to Normal remembers it as the last active mode;
+    /// a failed save is returned after the mode is applied.
+    fn set_mode_with(&mut self, mode: Mode, engine_ready: bool) -> Result<(), String> {
         match mode {
             Mode::Off => self.params.set_mode(Mode::Off),
             Mode::Normal => {
                 if !self.calibrated() {
                     return Err("needs_calibration".into());
+                }
+                if !engine_ready {
+                    return Err("no_engine".into());
                 }
                 // Unconditional: during a device loss the status shows
                 // DeviceLost while the latch is still set.
@@ -174,70 +222,32 @@ impl AppInner {
                 self.params.set_mode(Mode::Normal);
                 if self.settings.last_active_mode != Mode::Normal {
                     self.settings.last_active_mode = Mode::Normal;
-                    let _ = self.save();
+                    self.save()?;
                 }
             }
         }
         Ok(())
     }
 
-    /// Starts the engine on the saved devices. The caller has already
-    /// stopped any previous engine.
-    fn start_engine(&mut self) -> Result<(), String> {
-        let (Some(input), Some(output)) =
-            (self.settings.input.clone(), self.settings.output.clone())
-        else {
-            return Err("no_devices".into());
-        };
-        let cfg = EngineConfig {
-            input,
-            output,
+    fn engine_config(&self) -> Option<EngineConfig> {
+        Some(EngineConfig {
+            input: self.settings.input.clone()?,
+            output: self.settings.output.clone()?,
             input_channel: self.settings.input_channel,
-        };
-        match Engine::start(cfg, self.params.clone()) {
-            Ok(engine) => {
-                self.engine = Some(Arc::new(engine));
-                Ok(())
-            }
-            Err(e) => {
-                eprintln!("cannot start the audio engine: {e:#}");
-                Err("engine_start_failed".into())
-            }
-        }
+        })
     }
 
-    /// Stops the old engine, stores the new devices and starts a new engine
-    /// in Off.
-    fn switch_devices(
-        &mut self,
-        input: DeviceKey,
-        output: DeviceKey,
-        input_channel: Option<usize>,
-    ) -> Result<(), String> {
-        self.params.set_mode(Mode::Off);
-        // Joins the old engine's supervisor; no capture holds a clone
-        // because device changes are refused while capturing.
-        drop(self.engine.take());
-        self.pending_floor_db = None;
-        self.settings.input = Some(input);
-        self.settings.output = Some(output);
-        self.settings.input_channel = input_channel;
-        let saved = self.save();
-        self.push_params();
-        self.start_engine()?;
-        saved
-    }
-
-    /// Checks the engine can capture and marks a capture as running.
+    /// Checks the engine can capture and sets `busy`; the caller then
+    /// holds a [`BusyGuard`] for the capture.
     fn begin_capture(&mut self) -> Result<Arc<Engine>, String> {
-        if self.capturing {
+        if self.busy {
             return Err("busy".into());
         }
         let engine = self.engine.clone().ok_or("no_engine")?;
         if matches!(engine.status(), EngineStatus::DeviceLost { .. }) {
             return Err("device_lost".into());
         }
-        self.capturing = true;
+        self.busy = true;
         Ok(engine)
     }
 
@@ -247,7 +257,6 @@ impl AppInner {
         engine: &Arc<Engine>,
         samples: anyhow::Result<Vec<f32>>,
     ) -> Result<Vec<f32>, String> {
-        self.capturing = false;
         let samples = samples.map_err(|e| {
             eprintln!("calibration capture failed: {e:#}");
             "capture_failed".to_string()
@@ -304,16 +313,7 @@ pub fn apply_mode(app: &AppHandle, mode: Mode) -> Result<(), String> {
 
 /// Off ↔ last active mode, via [`next_mode`] and [`apply_mode`]'s rules.
 pub fn toggle_bypass_action(app: &AppHandle) -> Result<(), String> {
-    let result = {
-        let state = shared(app);
-        let mut inner = state.lock();
-        let next = next_mode(
-            inner.params.mode(),
-            inner.settings.last_active_mode,
-            inner.calibrated(),
-        );
-        inner.set_mode(next)
-    };
+    let result = shared(app).lock().toggle();
     notify(app);
     result
 }
@@ -328,21 +328,58 @@ pub fn startup(app: &AppHandle) {
                 .any(|d| d.key.id == k.id || d.key.name == k.name)
         })
     };
-    {
+    let devices_present = {
+        let state = shared(app);
+        let inner = state.lock();
+        present(&inputs, &inner.settings.input) && present(&outputs, &inner.settings.output)
+    };
+    if devices_present && restart_engine(app, |_| Ok(())).is_ok() {
         let state = shared(app);
         let mut inner = state.lock();
-        if present(&inputs, &inner.settings.input) && present(&outputs, &inner.settings.output) {
-            inner.params.set_mode(Mode::Off);
-            if inner.start_engine().is_ok()
-                && inner.calibrated()
-                && inner.settings.last_active_mode == Mode::Normal
-            {
-                let _ = inner.set_mode(Mode::Normal);
+        if inner.calibrated() && inner.settings.last_active_mode == Mode::Normal {
+            if let Err(e) = inner.set_mode(Mode::Normal) {
+                eprintln!("cannot restore Normal at startup: {e}");
             }
         }
     }
-    // Also when no engine starts: the tray's Normal item follows `calibrated`.
+    // Also when no engine starts: the tray's Normal item must be refreshed.
     notify(app);
+}
+
+/// Replaces the engine in Off. Devices are closed and opened without the
+/// state lock; `busy` keeps captures and other restarts out meanwhile.
+/// `prepare` runs under the lock first (e.g. to store new devices); an Err
+/// from it aborts before anything is stopped.
+fn restart_engine(
+    app: &AppHandle,
+    prepare: impl FnOnce(&mut AppInner) -> Result<(), String>,
+) -> Result<(), String> {
+    let (old, cfg, params) = {
+        let state = shared(app);
+        let mut inner = state.lock();
+        if inner.busy {
+            return Err("busy".into());
+        }
+        prepare(&mut inner)?;
+        inner.busy = true;
+        inner.params.set_mode(Mode::Off);
+        (
+            inner.engine.take(),
+            inner.engine_config(),
+            inner.params.clone(),
+        )
+    };
+    let _busy = BusyGuard(app);
+    // Joins the old supervisor. `busy` excluded captures, so this is the
+    // only reference.
+    drop(old);
+    let cfg = cfg.ok_or("no_devices")?;
+    let engine = Engine::start(cfg, params).map_err(|e| {
+        eprintln!("cannot start the audio engine: {e:#}");
+        "engine_start_failed".to_string()
+    })?;
+    shared(app).lock().engine = Some(Arc::new(engine));
+    Ok(())
 }
 
 /// Emits `state-changed` and refreshes the tray when the engine status or
@@ -480,16 +517,18 @@ pub async fn set_devices(
     input_channel: Option<usize>,
 ) -> Result<(), String> {
     run_blocking(move || {
-        let result = {
-            let state = shared(&app);
-            let mut inner = state.lock();
-            if inner.capturing {
-                return Err("busy".into());
-            }
-            inner.switch_devices(input, output, input_channel)
-        };
+        let mut saved = Ok(());
+        let result = restart_engine(&app, |inner| {
+            inner.pending_floor_db = None;
+            inner.settings.input = Some(input);
+            inner.settings.output = Some(output);
+            inner.settings.input_channel = input_channel;
+            inner.push_params();
+            saved = inner.save();
+            Ok(())
+        });
         notify(&app);
-        result
+        result.and(saved)
     })
     .await
 }
@@ -532,6 +571,7 @@ pub async fn set_gate_range(app: AppHandle, db: Option<f32>) -> Result<(), Strin
 pub async fn calibrate_silence(app: AppHandle) -> Result<f32, String> {
     run_blocking(move || {
         let engine = shared(&app).lock().begin_capture()?;
+        let _busy = BusyGuard(&app);
         let captured = engine.capture(SILENCE_SECONDS);
         let state = shared(&app);
         let mut inner = state.lock();
@@ -560,6 +600,7 @@ pub async fn calibrate_speech(app: AppHandle, distance_cm: f32) -> Result<Calibr
                 let floor = inner.pending_floor_db.ok_or("needs_silence")?;
                 (inner.begin_capture()?, floor)
             };
+            let _busy = BusyGuard(&app);
             let captured = engine.capture(SPEECH_SECONDS);
             let state = shared(&app);
             let mut inner = state.lock();
@@ -706,10 +747,10 @@ mod tests {
         upsert_calibration(&mut s, key("id", "Mic"), cal());
         let mut app = inner(s);
         assert_eq!(app.params.snapshot().unwrap().calibration, Some(cal()));
-        assert_eq!(app.set_mode(Mode::Normal), Ok(()));
+        assert_eq!(app.set_mode_with(Mode::Normal, true), Ok(()));
         assert_eq!(app.params.mode(), Mode::Normal);
         assert_eq!(app.settings.last_active_mode, Mode::Normal);
-        assert_eq!(app.set_mode(Mode::Off), Ok(()));
+        assert_eq!(app.set_mode_with(Mode::Off, true), Ok(()));
         assert_eq!(app.params.mode(), Mode::Off);
         assert_eq!(app.settings.last_active_mode, Mode::Normal);
     }
@@ -718,6 +759,66 @@ mod tests {
     fn capture_needs_a_running_engine() {
         let mut app = inner(Settings::default());
         assert_eq!(app.begin_capture().err(), Some("no_engine".into()));
-        assert!(!app.capturing);
+        assert!(!app.busy);
+    }
+
+    fn calibrated_settings(last_active_mode: Mode) -> Settings {
+        let mut s = Settings {
+            input: Some(key("id", "Mic")),
+            last_active_mode,
+            ..Settings::default()
+        };
+        upsert_calibration(&mut s, key("id", "Mic"), cal());
+        s
+    }
+
+    #[test]
+    fn normal_is_refused_without_a_running_engine() {
+        let mut app = inner(calibrated_settings(Mode::Off));
+        assert!(app.calibrated() && !app.engine_ready());
+        assert!(!app.snapshot().normal_available);
+        assert_eq!(app.set_mode(Mode::Normal), Err("no_engine".into()));
+        assert_eq!(app.params.mode(), Mode::Off);
+        assert_eq!(app.settings.last_active_mode, Mode::Off);
+    }
+
+    #[test]
+    fn toggle_stays_off_without_a_running_engine() {
+        let mut app = inner(calibrated_settings(Mode::Normal));
+        assert_eq!(app.toggle(), Ok(()));
+        assert_eq!(app.params.mode(), Mode::Off);
+        // with an engine the same toggle goes to Normal, and back
+        assert_eq!(app.toggle_with(true), Ok(()));
+        assert_eq!(app.params.mode(), Mode::Normal);
+        assert_eq!(app.toggle_with(true), Ok(()));
+        assert_eq!(app.params.mode(), Mode::Off);
+    }
+
+    #[test]
+    fn save_is_a_no_op_when_not_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let app = AppInner::new(Settings::default(), false, path.clone());
+        assert_eq!(app.save(), Ok(()));
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_save_of_last_active_mode_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, "").unwrap();
+        // the parent "directory" is a file, so the save fails
+        let mut app = AppInner::new(
+            calibrated_settings(Mode::Off),
+            true,
+            blocker.join("settings.json"),
+        );
+        assert_eq!(
+            app.set_mode_with(Mode::Normal, true),
+            Err("save_failed".into())
+        );
+        assert_eq!(app.params.mode(), Mode::Normal, "the mode still applies");
     }
 }

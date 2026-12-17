@@ -40,6 +40,10 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
 pub fn run() {
     let app = tauri::Builder::default()
+        // First, so a second launch exits before touching any device.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tray::show_main_window(app);
+        }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(hotkey::on_shortcut)
@@ -76,9 +80,10 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
-    app.run(|app, event| {
-        if let RunEvent::Exit = event {
-            commands::shutdown(app);
-        }
+    app.run(|app, event| match event {
+        RunEvent::Exit => commands::shutdown(app),
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => tray::show_main_window(app),
+        _ => {}
     });
 }
