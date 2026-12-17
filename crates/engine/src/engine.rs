@@ -467,6 +467,9 @@ struct OutputPath {
     update_every: usize,
     /// Recent largest output callback, in 48 kHz samples.
     block_max: WindowedMax,
+    /// Fill above which audio is dropped to resync: `target + RESYNC_EXCESS`,
+    /// or higher while draining down to a lowered target.
+    resync_above: usize,
     /// Output waits for the ring to reach the target before playing.
     primed: bool,
     /// Frames of fade-in left after priming.
@@ -505,6 +508,7 @@ impl OutputPath {
             since_update: 0,
             update_every: (rate as usize / 100).max(1),
             block_max: WindowedMax::new(IN_BLOCK_WINDOW),
+            resync_above: TARGET_FILL + RESYNC_EXCESS,
             primed: false,
             fade_in: 0,
             fade_len: (rate as usize * FADE_MS / 1000).max(1),
@@ -531,13 +535,22 @@ impl OutputPath {
         let out_48k = self.block_max.update(to_48k(frames, self.rate));
         let needed = Self::required_target(out_48k, self.shared.in_block_48k.load(R));
         if needed != self.target {
+            // A lower target is reached by draining through the drift
+            // controller, not by skipping audio: the old resync limit holds
+            // until the fill is down.
+            self.resync_above = self.resync_above.max(needed + RESYNC_EXCESS);
             self.target = needed;
             self.drift = DriftController::new(needed);
             self.shared.target_fill.store(needed, R);
         }
 
         let mut fill = fill_start;
-        if fill > self.target + RESYNC_EXCESS {
+        // While draining, the limit follows the fill down (30 ms above it)
+        // to `target + RESYNC_EXCESS`; at a steady fill it is exactly that.
+        self.resync_above = self
+            .resync_above
+            .min((fill + RESYNC_EXCESS).max(self.target + RESYNC_EXCESS));
+        if fill > self.resync_above {
             self.ring.skip(fill - self.target);
             fill = self.target;
             // Dropping audio that piled up while nothing played (start-up,
@@ -1509,13 +1522,25 @@ mod tests {
         out.render(&mut data);
         let high = rig.shared.target_fill.load(R);
         assert_eq!(high, OutputPath::required_target(128, 4096));
-        for _ in 0..(6 * SR / 128) {
+        let fill_before = rig.shared.ring_fill.load(R);
+        // The target comes down after 2.5-5 s; draining at the drift
+        // controller's 0.5 % takes several seconds more.
+        for _ in 0..(16 * SR / 128) {
             rig.input.process(&[0.1; 128]);
             out.render(&mut data);
         }
         assert_eq!(
             rig.shared.target_fill.load(R),
             OutputPath::required_target(128, 128)
+        );
+        // The excess drains through the drift controller: no audio is
+        // dropped, so no overrun is counted.
+        assert_eq!(rig.shared.meter.overruns(), 0);
+        let fill_after = rig.shared.ring_fill.load(R);
+        assert!(
+            fill_after <= OutputPath::required_target(128, 128) + RESYNC_EXCESS
+                && fill_after < fill_before,
+            "fill {fill_before} -> {fill_after}"
         );
     }
 

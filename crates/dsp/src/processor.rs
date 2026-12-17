@@ -618,6 +618,40 @@ mod tests {
             p.process(chunk);
             open.push((p.meter().gate_open, chunk.len()));
         }
+        // The near voice gets through: gate open through every burst (as
+        // the delayed signal reaches it) and every 5 ms window of the
+        // burst within BURST_TOLERANCE_DB of the latency-aligned input.
+        let mut ends = Vec::with_capacity(open.len());
+        let mut end = 0;
+        for &(o, len) in &open {
+            end += len;
+            ends.push((end, o));
+        }
+        let win = ms(5);
+        for b in 0..bursts {
+            let t = lead + b * period;
+            let closed = ends
+                .iter()
+                .filter(|(e, _)| (t + LAT + ms(6)..=t + LAT + ms(200)).contains(e))
+                .any(|(_, o)| !o);
+            assert!(
+                !closed,
+                "noise {noise_db} max {max_cm} block {block}: gate closed in burst {b}"
+            );
+            let mut a = t + win;
+            while a + win <= t + ms(200) {
+                let d_in = lin_to_db(rms(&input[a..a + win]));
+                let d_out = lin_to_db(rms(&out[a + LAT..a + LAT + win]));
+                assert!(
+                    d_out - d_in >= -BURST_TOLERANCE_DB,
+                    "noise {noise_db} max {max_cm} block {block}: burst {b} at +{} ms: {:.2} dB",
+                    (a - t) / 48,
+                    d_out - d_in
+                );
+                a += ms(1);
+            }
+        }
+
         let tail = speech_end + ms(1_000);
         let mut pos = 0;
         let (mut open_n, mut total) = (0, 0);
@@ -636,6 +670,9 @@ mod tests {
     }
 
     const LAT: usize = 480;
+    /// Same per-window criterion as the acceptance tests (output >= input
+    /// - 1 dB); here the input also carries the noise the denoiser removes.
+    const BURST_TOLERANCE_DB: f32 = 1.0;
 
     #[test]
     fn steady_noise_just_under_close_threshold_is_learned_and_gated() {
@@ -667,8 +704,15 @@ mod tests {
 
     #[test]
     fn reviewer_fan_noise_probes_are_suppressed() {
-        for (noise_db, max_cm) in [(-54.6, 150.0), (-46.6, 60.0), (-40.6, 30.0)] {
-            let (open, suppressed) = noise_probe(noise_db, max_cm, 48);
+        for (noise_db, max_cm, block) in [
+            (-54.6, 150.0, 48),
+            (-46.6, 60.0, 48),
+            (-40.6, 30.0, 48),
+            (-54.6, 150.0, 512),
+            (-46.6, 60.0, 512),
+            (-40.6, 30.0, 512),
+        ] {
+            let (open, suppressed) = noise_probe(noise_db, max_cm, block);
             assert!(
                 open < 0.05,
                 "noise {noise_db} max {max_cm}: gate open {open:.2} of the tail"

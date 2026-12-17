@@ -258,7 +258,11 @@ impl AppInner {
         let r = resolve_saved_devices(&mut self.settings, inputs, outputs);
         if r.rekeyed {
             self.pending_floor_db = None;
-            self.params.set_mode(Mode::Off);
+            // Only a calibration that no longer matches exactly (input
+            // re-keyed) stops Normal; a re-keyed output alone does not.
+            if !self.calibrated() {
+                self.params.set_mode(Mode::Off);
+            }
             self.push_params();
             if let Err(e) = self.save() {
                 eprintln!("cannot save the re-keyed devices: {e}");
@@ -1057,6 +1061,19 @@ mod tests {
         assert!(!app.calibrated());
         assert_eq!(app.params.mode(), Mode::Off);
         assert_eq!(app.params.snapshot().unwrap().calibration, None);
+    }
+
+    #[test]
+    fn rekeyed_output_alone_keeps_normal() {
+        let mut s = calibrated_settings(Mode::Normal);
+        s.output = Some(key("bh", "BlackHole 2ch"));
+        let mut app = inner(s);
+        app.params.set_mode(Mode::Normal);
+        let present = app.resolve_devices(&[key("id", "Mic")], &[key("bh-2", "BlackHole 2ch")]);
+        assert!(present);
+        assert_eq!(app.settings.output, Some(key("bh-2", "BlackHole 2ch")));
+        assert!(app.calibrated());
+        assert_eq!(app.params.mode(), Mode::Normal);
     }
 
     #[test]
