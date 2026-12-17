@@ -1126,6 +1126,9 @@ mod tests {
             shared.clone(),
         )
         .unwrap();
+        // Debug builds are slow; only the watchdog test wants overruns.
+        let mut input = input;
+        input.budget_scale = 1000.0;
         (
             Rig {
                 params,
@@ -1389,7 +1392,7 @@ mod tests {
         assert!(rig.shared.meter.overruns() >= 1);
         assert_eq!(rig.input.processor.mode(), Mode::Off);
         // Requests for Normal are refused until the latch is cleared.
-        rig.input.budget_scale = 1.0;
+        rig.input.budget_scale = 1000.0;
         rig.params.set_mode(Mode::Normal);
         rig.input.process(&block);
         assert_eq!(rig.input.processor.mode(), Mode::Off);
@@ -1486,6 +1489,84 @@ mod tests {
             engine.latency_ms()
         );
         assert!(engine.capture(0.0).is_err());
+        engine.stop();
+    }
+
+    /// Forces a device-loss rebuild on real devices; same env vars as
+    /// `live_capture_smoke`.
+    #[test]
+    #[ignore]
+    fn live_rebuild_and_bypass() {
+        let (Ok(i), Ok(o)) = (
+            std::env::var("ANC_TEST_INPUT"),
+            std::env::var("ANC_TEST_OUTPUT"),
+        ) else {
+            eprintln!("ANC_TEST_INPUT / ANC_TEST_OUTPUT not set; skipped");
+            return;
+        };
+        let find = |devs: Vec<crate::DeviceInfo>, q: &str| {
+            devs.into_iter()
+                .find(|d| d.key.name.contains(q))
+                .unwrap()
+                .key
+        };
+        let cfg = EngineConfig {
+            input: find(list_inputs(), &i),
+            output: find(list_outputs(), &o),
+            input_channel: None,
+        };
+        let engine = Engine::start(cfg, Arc::new(SharedParams::new())).unwrap();
+        let wait_for = |want: &EngineStatus, limit: Duration| {
+            let t0 = Instant::now();
+            while engine.status() != *want {
+                assert!(
+                    t0.elapsed() < limit,
+                    "status {:?}, wanted {want:?}",
+                    engine.status()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // A capture in flight when the streams are rebuilt errors out.
+        let epoch = engine.shared.epoch.load(R);
+        std::thread::scope(|s| {
+            let cap = s.spawn(|| engine.capture(3.0));
+            std::thread::sleep(Duration::from_millis(300));
+            engine.shared.input_lost.store(true, Ordering::Release);
+            wait_for(
+                &EngineStatus::DeviceLost {
+                    input: true,
+                    output: false,
+                },
+                Duration::from_millis(500),
+            );
+            wait_for(&EngineStatus::Running, Duration::from_secs(3));
+            let err = cap.join().unwrap().unwrap_err();
+            eprintln!("in-flight capture: {err}");
+        });
+        assert!(
+            engine.shared.epoch.load(R) > epoch,
+            "streams were not rebuilt"
+        );
+        // The rebuilt streams deliver audio.
+        assert_eq!(engine.capture(0.5).unwrap().len(), 24_000);
+
+        // Auto-bypass shows, survives a loss, and clears.
+        engine.shared.bypass.store(true, Ordering::Release);
+        engine.shared.bypass_tripped.store(true, Ordering::Release);
+        wait_for(&EngineStatus::AutoBypassed, Duration::from_millis(500));
+        engine.shared.output_lost.store(true, Ordering::Release);
+        wait_for(
+            &EngineStatus::DeviceLost {
+                input: false,
+                output: true,
+            },
+            Duration::from_millis(500),
+        );
+        wait_for(&EngineStatus::AutoBypassed, Duration::from_secs(3));
+        engine.clear_auto_bypass();
+        assert_eq!(engine.status(), EngineStatus::Running);
         engine.stop();
     }
 }
