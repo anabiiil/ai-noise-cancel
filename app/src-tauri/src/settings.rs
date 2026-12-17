@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_MAX_DISTANCE_CM: f32 = 30.0;
-const MIN_MAX_DISTANCE_CM: f32 = 5.0;
-const MAX_MAX_DISTANCE_CM: f32 = 150.0;
+pub(crate) const MIN_MAX_DISTANCE_CM: f32 = 5.0;
+pub(crate) const MAX_MAX_DISTANCE_CM: f32 = 150.0;
 const DEFAULT_NOISE_STRENGTH: f32 = 0.4;
-const MIN_GATE_RANGE_DB: f32 = -60.0;
-const MAX_GATE_RANGE_DB: f32 = -20.0;
+pub(crate) const MIN_GATE_RANGE_DB: f32 = -60.0;
+pub(crate) const MAX_GATE_RANGE_DB: f32 = -20.0;
 const MAX_BACKUP_SLOTS: u32 = 100;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -41,7 +41,10 @@ pub struct StoredCalibration {
     pub cal: Calibration,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Serializes as `{"kind":"exact","calibration":{..}}`,
+/// `{"kind":"name_only","calibration":{..}}` or `{"kind":"none"}`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "calibration", rename_all = "snake_case")]
 pub enum CalibrationMatch {
     Exact(Calibration),
     NameOnly(Calibration),
@@ -506,6 +509,24 @@ mod tests {
         let s = load(&path).settings;
         assert_eq!(s.max_distance_cm, 30.0);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn calibration_match_serializes_with_kind_tag() {
+        let json = |m: CalibrationMatch| serde_json::to_value(m).unwrap();
+        assert_eq!(
+            json(CalibrationMatch::Exact(cal(-30.0))),
+            serde_json::json!({"kind": "exact", "calibration":
+                {"level_db": -30.0, "distance_cm": 15.0, "noise_floor_db": -70.0}})
+        );
+        assert_eq!(
+            json(CalibrationMatch::NameOnly(cal(-30.0)))["kind"],
+            serde_json::json!("name_only")
+        );
+        assert_eq!(
+            json(CalibrationMatch::None),
+            serde_json::json!({"kind": "none"})
+        );
     }
 
     #[test]
