@@ -28,6 +28,13 @@ pub fn downmix(interleaved: &[f32], channels: usize, pick: Option<usize>, out: &
         }
     }
     out[written..].fill(0.0);
+    // One NaN or infinity would poison the resampler and every DSP state
+    // downstream; a device should never send one, but treat it as silence.
+    for s in out[..written].iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
+    }
 }
 
 /// Copies each mono sample to every channel of an interleaved buffer.
@@ -90,5 +97,17 @@ mod tests {
         let mut out = [9.0; 2];
         downmix(&[1.0], 0, None, &mut out);
         assert_eq!(out, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn downmix_replaces_non_finite_samples_with_zero() {
+        let mut out = [9.0; 3];
+        downmix(&[f32::NAN, 0.5, f32::INFINITY], 1, None, &mut out);
+        assert_eq!(out, [0.0, 0.5, 0.0]);
+        let mut out = [9.0; 2];
+        downmix(&[f32::NAN, 1.0, 0.5, 0.5], 2, None, &mut out);
+        assert_eq!(out, [0.0, 0.5]);
+        downmix(&[1.0, f32::NEG_INFINITY, 0.5, 0.5], 2, Some(1), &mut out);
+        assert_eq!(out, [0.0, 0.5]);
     }
 }

@@ -45,7 +45,7 @@ fn make_key(id: Option<String>, name: Option<String>) -> Option<DeviceKey> {
     }
 }
 
-fn key_of(device: &cpal::Device) -> Option<DeviceKey> {
+pub(crate) fn key_of(device: &cpal::Device) -> Option<DeviceKey> {
     let id = device.id().ok().map(|id| id.to_string());
     let name = device.description().ok().map(|d| d.name().to_string());
     make_key(id, name)
@@ -100,6 +100,34 @@ pub fn list_outputs() -> Vec<DeviceInfo> {
     list
 }
 
+/// How a saved [`DeviceKey`] matches the devices listed now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyMatch {
+    /// The device at this index has the same id.
+    Exact(usize),
+    /// No id matches, but exactly one device has the same (non-empty) name:
+    /// most likely the same device with a new id, e.g. another USB port.
+    Renamed(usize),
+    /// No id matches and no name, or two or more devices share the name.
+    Missing,
+}
+
+/// The one rule for finding a saved device in a list: id first, then the
+/// name only when exactly one device has it.
+pub fn resolve_key(key: &DeviceKey, list: &[DeviceKey]) -> KeyMatch {
+    if let Some(i) = list.iter().position(|d| d.id == key.id) {
+        return KeyMatch::Exact(i);
+    }
+    if key.name.is_empty() {
+        return KeyMatch::Missing;
+    }
+    let mut same = list.iter().enumerate().filter(|(_, d)| d.name == key.name);
+    match (same.next(), same.next()) {
+        (Some((i, _)), None) => KeyMatch::Renamed(i),
+        _ => KeyMatch::Missing,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +177,34 @@ mod tests {
         assert_eq!(flags, [false, true, false]);
         mark_default(&mut list, None);
         assert!(list.iter().all(|d| !d.is_default));
+    }
+
+    fn k(id: &str, name: &str) -> DeviceKey {
+        DeviceKey {
+            id: id.into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn resolve_key_prefers_id_then_a_unique_name() {
+        let list = [
+            k("1", "Mic"),
+            k("2", "USB Mic"),
+            k("3", "Twin"),
+            k("4", "Twin"),
+        ];
+        // Same id: exact, even when the name changed.
+        assert_eq!(resolve_key(&k("2", "Old name"), &list), KeyMatch::Exact(1));
+        // Id gone, one device with the name: renamed to that device.
+        assert_eq!(resolve_key(&k("9", "USB Mic"), &list), KeyMatch::Renamed(1));
+        // Id gone, two devices with the name: ambiguous, not present.
+        assert_eq!(resolve_key(&k("9", "Twin"), &list), KeyMatch::Missing);
+        // Neither id nor name.
+        assert_eq!(resolve_key(&k("9", "Gone"), &list), KeyMatch::Missing);
+        // An empty name never matches by name.
+        assert_eq!(resolve_key(&k("9", ""), &[k("5", "")]), KeyMatch::Missing);
+        assert_eq!(resolve_key(&k("1", "Mic"), &[]), KeyMatch::Missing);
     }
 
     /// Needs real audio hardware; run with `--ignored`.

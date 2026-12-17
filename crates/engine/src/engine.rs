@@ -33,8 +33,8 @@ use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Adjustable, Async, FixedAsync, PolynomialDegree, Resampler};
 
 use crate::{
-    downmix, list_inputs, list_outputs, upmix, DeviceKey, DriftController, EngineStatus,
-    OverrunWatch, SharedMeter, SharedParams,
+    downmix, list_inputs, list_outputs, resolve_key, upmix, DeviceKey, DriftController,
+    EngineStatus, KeyMatch, OverrunWatch, SharedMeter, SharedParams,
 };
 
 const SR: usize = SAMPLE_RATE as usize;
@@ -156,7 +156,7 @@ struct Shared {
     out_rate: AtomicU32,
     in_block: AtomicUsize,
     out_block: AtomicUsize,
-    /// Largest input callback seen, in 48 kHz samples.
+    /// Largest recent input callback (see [`WindowedMax`]), in 48 kHz samples.
     in_block_48k: AtomicUsize,
     target_fill: AtomicUsize,
 }
@@ -199,6 +199,43 @@ fn to_48k(frames: usize, rate: u32) -> usize {
     (frames as u64 * SR as u64 / rate.max(1) as u64) as usize
 }
 
+/// Callback sizes are remembered for 2.5-5 s (see [`WindowedMax`]).
+const IN_BLOCK_WINDOW: usize = SR * 5 / 2;
+
+/// Largest block size seen recently: the max of the current bucket and the
+/// previous one, each `window` samples long. One oversized callback is
+/// forgotten after two buckets, a steady size is always reported, and the
+/// result changes only when a bucket closes or a larger block arrives.
+struct WindowedMax {
+    window: usize,
+    current: usize,
+    previous: usize,
+    elapsed: usize,
+}
+
+impl WindowedMax {
+    fn new(window: usize) -> Self {
+        Self {
+            window,
+            current: 0,
+            previous: 0,
+            elapsed: 0,
+        }
+    }
+
+    /// Records a block of `samples` (48 kHz); returns the recent maximum.
+    fn update(&mut self, samples: usize) -> usize {
+        self.current = self.current.max(samples);
+        self.elapsed += samples;
+        if self.elapsed >= self.window {
+            self.previous = self.current;
+            self.current = 0;
+            self.elapsed = 0;
+        }
+        self.current.max(self.previous)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Input path
 
@@ -227,6 +264,7 @@ struct InputPath {
     ring: HeapProd<f32>,
     /// The last push found the ring full.
     ring_full: bool,
+    block_max: WindowedMax,
     capture: HeapProd<f32>,
     params: Arc<SharedParams>,
     shared: Arc<Shared>,
@@ -282,6 +320,7 @@ impl InputPath {
             budget_scale: 1.0,
             ring,
             ring_full: false,
+            block_max: WindowedMax::new(IN_BLOCK_WINDOW),
             capture,
             params,
             shared,
@@ -316,9 +355,8 @@ impl InputPath {
     fn process(&mut self, data: &[f32]) {
         let frames = data.len() / self.channels;
         self.shared.in_block.store(frames, R);
-        self.shared
-            .in_block_48k
-            .fetch_max(to_48k(frames, self.rate), R);
+        let recent_max = self.block_max.update(to_48k(frames, self.rate));
+        self.shared.in_block_48k.store(recent_max, R);
         self.apply_params();
 
         let mut dsp_time = Duration::ZERO;
@@ -427,6 +465,8 @@ struct OutputPath {
     /// Device frames since the last drift update; updates every ~10 ms.
     since_update: usize,
     update_every: usize,
+    /// Recent largest output callback, in 48 kHz samples.
+    block_max: WindowedMax,
     /// Output waits for the ring to reach the target before playing.
     primed: bool,
     /// Frames of fade-in left after priming.
@@ -464,6 +504,7 @@ impl OutputPath {
             target: TARGET_FILL,
             since_update: 0,
             update_every: (rate as usize / 100).max(1),
+            block_max: WindowedMax::new(IN_BLOCK_WINDOW),
             primed: false,
             fade_in: 0,
             fade_len: (rate as usize * FADE_MS / 1000).max(1),
@@ -485,9 +526,11 @@ impl OutputPath {
         self.shared.out_block.store(frames, R);
         let fill_start = self.ring.occupied_len();
 
-        let needed =
-            Self::required_target(to_48k(frames, self.rate), self.shared.in_block_48k.load(R));
-        if needed > self.target {
+        // Follows the recent callback sizes both ways, so one oversized
+        // callback does not raise the latency for the whole session.
+        let out_48k = self.block_max.update(to_48k(frames, self.rate));
+        let needed = Self::required_target(out_48k, self.shared.in_block_48k.load(R));
+        if needed != self.target {
             self.target = needed;
             self.drift = DriftController::new(needed);
             self.shared.target_fill.store(needed, R);
@@ -628,16 +671,19 @@ fn find_device(key: &DeviceKey, input: bool) -> Option<cpal::Device> {
             return Some(d);
         }
     }
-    let mut devices = if input {
+    let devices = if input {
         host.input_devices().ok()?
     } else {
         host.output_devices().ok()?
     };
-    devices.find(|d| {
-        d.description()
-            .map(|desc| desc.name() == key.name)
-            .unwrap_or(false)
-    })
+    let (devices, keys): (Vec<_>, Vec<_>) = devices
+        .filter_map(|d| crate::devices::key_of(&d).map(|k| (d, k)))
+        .unzip();
+    // Id first; the name only when exactly one device has it.
+    match resolve_key(key, &keys) {
+        KeyMatch::Exact(i) | KeyMatch::Renamed(i) => devices.into_iter().nth(i),
+        KeyMatch::Missing => None,
+    }
 }
 
 /// The device's current rate and channel count with `f32` samples. With
@@ -861,8 +907,8 @@ impl Supervisor {
         }
         self.last_poll = Instant::now();
         let listed = |key: &DeviceKey, devs: Vec<crate::DeviceInfo>| {
-            devs.iter()
-                .any(|d| d.key.id == key.id || d.key.name == key.name)
+            let keys: Vec<DeviceKey> = devs.into_iter().map(|d| d.key).collect();
+            resolve_key(key, &keys) != KeyMatch::Missing
         };
         let in_ok = !lost_in || listed(&self.cfg.input, list_inputs());
         let out_ok = !lost_out || listed(&self.cfg.output, list_outputs());
@@ -1405,6 +1451,72 @@ mod tests {
         assert_eq!(m.threshold_db, open_threshold_db(&CAL, 60.0));
         assert!((m.level_db + 9.03).abs() < 0.05);
         assert!(!m.gate_open);
+    }
+
+    #[test]
+    fn non_finite_input_never_reaches_the_rings_or_the_meter() {
+        let (mut rig, mut ring) = input_rig(2, 44_100);
+        rig.params.set_calibration(Some(CAL));
+        rig.params.set_mode(Mode::Normal);
+        rig.shared.capture_armed.store(true, R);
+        let mut mono = vec![0.0; 441];
+        let mut stereo = vec![0.0; 882];
+        for i in 0..100 {
+            sine(440.0, 44_100, i * 441, &mut mono);
+            upmix(&mono, 2, &mut stereo);
+            if i == 50 {
+                stereo[10] = f32::NAN;
+                stereo[11] = f32::INFINITY;
+            }
+            rig.input.process(&stereo);
+            assert!(rig.shared.meter.snapshot().level_db.is_finite());
+        }
+        let mut got = vec![0.0; 48_000];
+        let n = rig.capture.pop_slice(&mut got);
+        assert!(n > 40_000 && got[..n].iter().all(|x| x.is_finite()));
+        let n = ring.pop_slice(&mut got);
+        assert!(n > 20_000 && got[..n].iter().all(|x| x.is_finite()));
+        // The gate opened again after the bad samples.
+        assert!(rig.shared.meter.snapshot().gate_open);
+    }
+
+    #[test]
+    fn windowed_max_forgets_an_outlier_within_five_seconds() {
+        let mut m = WindowedMax::new(IN_BLOCK_WINDOW);
+        assert_eq!(m.update(4096), 4096);
+        let mut frames = 4096;
+        let mut last = 0;
+        while frames < 2 * SR {
+            last = m.update(128);
+            frames += 128;
+        }
+        assert_eq!(last, 4096, "still remembered after 2 s");
+        while frames < 5 * SR + 128 {
+            last = m.update(128);
+            frames += 128;
+        }
+        assert_eq!(last, 128, "forgotten after 5 s");
+        // A steady size is always reported.
+        assert_eq!(m.update(256), 256);
+    }
+
+    #[test]
+    fn ring_target_comes_down_after_one_oversized_callback() {
+        let (mut rig, ring) = input_rig(1, 48_000);
+        let mut out = OutputPath::new(1, 48_000, ring, rig.shared.clone()).unwrap();
+        let mut data = vec![0.0; 128];
+        rig.input.process(&[0.1; 4096]);
+        out.render(&mut data);
+        let high = rig.shared.target_fill.load(R);
+        assert_eq!(high, OutputPath::required_target(128, 4096));
+        for _ in 0..(6 * SR / 128) {
+            rig.input.process(&[0.1; 128]);
+            out.render(&mut data);
+        }
+        assert_eq!(
+            rig.shared.target_fill.load(R),
+            OutputPath::required_target(128, 128)
+        );
     }
 
     #[test]
