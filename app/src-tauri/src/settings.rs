@@ -2,8 +2,10 @@ use anc_dsp::{Calibration, Mode};
 use anc_engine::DeviceKey;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_MAX_DISTANCE_CM: f32 = 30.0;
@@ -12,6 +14,9 @@ const MAX_MAX_DISTANCE_CM: f32 = 150.0;
 const DEFAULT_NOISE_STRENGTH: f32 = 0.4;
 const MIN_GATE_RANGE_DB: f32 = -60.0;
 const MAX_GATE_RANGE_DB: f32 = -20.0;
+const MAX_BACKUP_SLOTS: u32 = 100;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -68,6 +73,9 @@ pub fn match_calibration(s: &Settings, device: &DeviceKey) -> CalibrationMatch {
     if let Some(c) = s.calibrations.iter().find(|c| c.device.id == device.id) {
         return CalibrationMatch::Exact(c.cal);
     }
+    if device.name.is_empty() {
+        return CalibrationMatch::None;
+    }
     let mut same_name = s
         .calibrations
         .iter()
@@ -119,55 +127,104 @@ fn unix_ts() -> u64 {
         .unwrap_or(0)
 }
 
-/// Moves an unreadable settings file aside so it is never silently lost.
-fn back_up_corrupt(path: &Path) {
+/// Result of [`load`]. `settings` is always usable. `save_allowed` is false
+/// when a file exists at the path but could neither be read nor safely backed
+/// up: the caller must then not call [`save`], or it would overwrite the
+/// user's only copy.
+#[derive(Clone, Debug)]
+pub struct LoadOutcome {
+    pub settings: Settings,
+    pub save_allowed: bool,
+}
+
+/// Copies `bytes` to `<path>.bak-<ts>` (then `-1`, `-2`, ... when taken),
+/// never overwriting an existing backup, then removes the original. Returns
+/// true when a complete backup exists. A failure to remove the original after
+/// the backup is written still counts as success: the data is safe.
+fn back_up_corrupt_with_ts(path: &Path, bytes: &[u8], ts: u64) -> bool {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-        return;
+        return false;
     };
-    let ts = unix_ts();
-    for n in 0..100u32 {
+    for n in 0..MAX_BACKUP_SLOTS {
         let suffix = if n == 0 {
             String::new()
         } else {
             format!("-{n}")
         };
         let backup = path.with_file_name(format!("{name}.bak-{ts}{suffix}"));
-        if !backup.exists() {
-            let _ = std::fs::rename(path, backup);
-            return;
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        };
+        if file.write_all(bytes).and_then(|_| file.sync_all()).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&backup);
+            return false;
         }
+        let _ = std::fs::remove_file(path);
+        return true;
     }
+    false
 }
 
-/// Loads settings. Never fails: a missing or unreadable file gives defaults,
-/// and a corrupt file is renamed to `settings.json.bak-<unix-ts>` first.
-pub fn load(path: &Path) -> Settings {
+/// Loads settings. Never panics. A missing file gives defaults. A corrupt file
+/// is copied to `settings.json.bak-<unix-ts>` and removed, and defaults are
+/// returned. If the file exists but cannot be read, or cannot be backed up,
+/// defaults are returned with `save_allowed == false`.
+pub fn load(path: &Path) -> LoadOutcome {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
-        Err(_) => return Settings::default(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return LoadOutcome {
+                settings: Settings::default(),
+                save_allowed: true,
+            };
+        }
+        Err(_) => {
+            return LoadOutcome {
+                settings: Settings::default(),
+                save_allowed: false,
+            }
+        }
     };
     match serde_json::from_slice::<Settings>(&bytes) {
-        Ok(s) => sanitize(s),
+        Ok(s) => LoadOutcome {
+            settings: sanitize(s),
+            save_allowed: true,
+        },
         Err(_) => {
-            back_up_corrupt(path);
-            Settings::default()
+            let backed_up = back_up_corrupt_with_ts(path, &bytes, unix_ts());
+            LoadOutcome {
+                settings: Settings::default(),
+                save_allowed: backed_up,
+            }
         }
     }
 }
 
-/// Writes a temp file next to `path`, then renames it into place.
+/// Writes a uniquely named temp file next to `path`, then renames it into place.
 pub fn save(s: &Settings, path: &Path) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
     let json = serde_json::to_vec_pretty(s).map_err(io::Error::other)?;
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     let tmp = path.with_file_name(tmp_name);
     let result = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&json)?;
         f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, path)
     })();
     if result.is_err() {
@@ -296,7 +353,7 @@ mod tests {
         };
         upsert_calibration(&mut s, key("a", "Mic"), cal(-30.0));
         save(&s, &path).unwrap();
-        let back = load(&path);
+        let back = load(&path).settings;
         assert_eq!(
             serde_json::to_value(&back).unwrap(),
             serde_json::to_value(&s).unwrap()
@@ -312,7 +369,7 @@ mod tests {
     #[test]
     fn missing_file_gives_defaults() {
         let dir = tmp();
-        let s = load(&dir.path().join("settings.json"));
+        let s = load(&dir.path().join("settings.json")).settings;
         assert_eq!(
             serde_json::to_value(&s).unwrap(),
             serde_json::to_value(Settings::default()).unwrap()
@@ -324,7 +381,9 @@ mod tests {
         let dir = tmp();
         let path = dir.path().join("settings.json");
         std::fs::write(&path, "{not json").unwrap();
-        let s = load(&path);
+        let outcome = load(&path);
+        assert!(outcome.save_allowed);
+        let s = outcome.settings;
         assert_eq!(
             serde_json::to_value(&s).unwrap(),
             serde_json::to_value(Settings::default()).unwrap()
@@ -345,7 +404,7 @@ mod tests {
         let dir = tmp();
         let path = dir.path().join("settings.json");
         std::fs::write(&path, r#"{"version":1,"max_distance_cm":50,"future":true}"#).unwrap();
-        let s = load(&path);
+        let s = load(&path).settings;
         assert_eq!(s.max_distance_cm, 50.0);
         let d = Settings::default();
         assert_eq!(s.noise_strength, d.noise_strength);
@@ -362,19 +421,19 @@ mod tests {
         let write = |json: &str| std::fs::write(&path, json).unwrap();
 
         write(r#"{"max_distance_cm":1000,"noise_strength":5,"gate_range_db":-5}"#);
-        let s = load(&path);
+        let s = load(&path).settings;
         assert_eq!(s.max_distance_cm, 150.0);
         assert_eq!(s.noise_strength, 1.0);
         assert_eq!(s.gate_range_db, None);
 
         write(r#"{"max_distance_cm":0.5,"noise_strength":-2,"gate_range_db":-80}"#);
-        let s = load(&path);
+        let s = load(&path).settings;
         assert_eq!(s.max_distance_cm, 5.0);
         assert_eq!(s.noise_strength, 0.0);
         assert_eq!(s.gate_range_db, None);
 
         write(r#"{"max_distance_cm":80,"noise_strength":0.5,"gate_range_db":-35}"#);
-        let s = load(&path);
+        let s = load(&path).settings;
         assert_eq!(
             (s.max_distance_cm, s.noise_strength, s.gate_range_db),
             (80.0, 0.5, Some(-35.0))
@@ -434,7 +493,7 @@ mod tests {
             {"device":{"id":"a","name":"A"},"cal":{"level_db":-30,"distance_cm":15,"noise_floor_db":-70}},
             {"device":{"id":"b","name":"B"},"cal":{"level_db":-30,"distance_cm":0,"noise_floor_db":-70}}]}"#,
         );
-        let s = load(&path);
+        let s = load(&path).settings;
         assert_eq!(s.calibrations.len(), 1);
         assert_eq!(s.calibrations[0].device.id, "a");
     }
@@ -444,8 +503,104 @@ mod tests {
         let dir = tmp();
         let path = dir.path().join("settings.json");
         std::fs::write(&path, r#"{"max_distance_cm":"far"}"#).unwrap();
-        let s = load(&path);
+        let s = load(&path).settings;
         assert_eq!(s.max_distance_cm, 30.0);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn empty_device_name_never_name_matches() {
+        let mut s = Settings::default();
+        upsert_calibration(&mut s, key("a", ""), cal(-30.0));
+        assert_eq!(match_calibration(&s, &key("z", "")), CalibrationMatch::None);
+    }
+
+    fn list(dir: &Path) -> Vec<String> {
+        let mut v: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn existing_backup_is_not_clobbered() {
+        let dir = tmp();
+        let path = dir.path().join("settings.json");
+        std::fs::write(dir.path().join("settings.json.bak-100"), "old0").unwrap();
+        std::fs::write(dir.path().join("settings.json.bak-100-1"), "old1").unwrap();
+        std::fs::write(&path, "{broken").unwrap();
+        assert!(back_up_corrupt_with_ts(&path, b"{broken", 100));
+        let read = |n: &str| std::fs::read_to_string(dir.path().join(n)).unwrap();
+        assert_eq!(read("settings.json.bak-100"), "old0");
+        assert_eq!(read("settings.json.bak-100-1"), "old1");
+        assert_eq!(read("settings.json.bak-100-2"), "{broken");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn backup_gives_up_when_all_slots_taken() {
+        let dir = tmp();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{broken").unwrap();
+        for n in 0..MAX_BACKUP_SLOTS {
+            let suffix = if n == 0 {
+                String::new()
+            } else {
+                format!("-{n}")
+            };
+            std::fs::write(dir.path().join(format!("settings.json.bak-5{suffix}")), "x").unwrap();
+        }
+        assert!(!back_up_corrupt_with_ts(&path, b"{broken", 5));
+        assert!(
+            path.exists(),
+            "original must stay when no backup could be made"
+        );
+    }
+
+    #[cfg(unix)]
+    fn is_root_like(dir: &Path) -> bool {
+        // permission tests are meaningless when the process ignores mode bits
+        std::fs::write(dir.join("probe"), "").is_ok()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_or_unbackupable_file_disallows_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |p: &Path, mode| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+
+        // 1. file exists but cannot be read
+        let dir = tmp();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"max_distance_cm":50}"#).unwrap();
+        set(&path, 0o000);
+        if std::fs::read(&path).is_ok() {
+            set(&path, 0o644);
+            return; // running as root: mode bits are not enforced
+        }
+        let outcome = load(&path);
+        assert!(!outcome.save_allowed);
+        assert_eq!(outcome.settings.max_distance_cm, 30.0);
+        set(&path, 0o644);
+        assert!(path.exists());
+
+        // 2. corrupt file in a read-only directory: backup cannot be created
+        let dir = tmp();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{not json").unwrap();
+        set(dir.path(), 0o555);
+        let skip = is_root_like(dir.path());
+        let outcome = load(&path);
+        set(dir.path(), 0o755);
+        if skip {
+            return;
+        }
+        assert!(!outcome.save_allowed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+        assert_eq!(list(dir.path()), vec!["settings.json".to_string()]);
     }
 }
