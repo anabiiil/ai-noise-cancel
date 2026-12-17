@@ -113,4 +113,20 @@ mod tests {
         let mut w = OverrunWatch::new(0, Duration::from_secs(1));
         assert!(w.record(t0, OVER, BUDGET));
     }
+
+    #[test]
+    fn window_boundary_is_inclusive() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        // First and third overrun exactly one window apart: trips.
+        let mut w = OverrunWatch::new(3, ms(1000));
+        assert!(!w.record(t0, OVER, BUDGET));
+        assert!(!w.record(t0 + ms(500), OVER, BUDGET));
+        assert!(w.record(t0 + ms(1000), OVER, BUDGET));
+        // One millisecond more: does not.
+        let mut w = OverrunWatch::new(3, ms(1000));
+        assert!(!w.record(t0, OVER, BUDGET));
+        assert!(!w.record(t0 + ms(500), OVER, BUDGET));
+        assert!(!w.record(t0 + ms(1001), OVER, BUDGET));
+    }
 }

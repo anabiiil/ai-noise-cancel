@@ -1,6 +1,7 @@
 //! Lock-free state shared between the control thread and the audio threads.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::Mutex;
 
 use anc_dsp::{Calibration, MeterSnapshot, Mode};
 use serde::Serialize;
@@ -22,26 +23,50 @@ impl AtomicF32 {
     }
 }
 
+/// A consistent copy of the multi-field parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParamsSnapshot {
+    pub max_distance_cm: f32,
+    pub noise_strength: f32,
+    /// Gate attenuation in dB; `None` means full mute.
+    pub range_db: Option<f32>,
+    pub calibration: Option<Calibration>,
+    /// Even sequence number of the write this snapshot reflects. Re-apply
+    /// only when it differs from the last one applied.
+    pub generation: u64,
+}
+
 /// Engine settings written by the control thread, read by the audio thread.
 ///
-/// Every setter bumps `generation` (Release) after writing its field; the
-/// audio thread loads it (Acquire) and re-reads the fields only when it
-/// changed. A read that overlaps a multi-field update may see a mix, but the
-/// last setter's bump forces one more re-read, so it always settles. No
-/// allocation or locking anywhere.
+/// `max_distance_cm`, `noise_strength`, the range (+ mute flag) and the
+/// calibration fields form one seqlock-protected group, so a reader never
+/// sees a half-written set (for example `has_calibration` with stale zero
+/// fields). Setters serialize on a mutex (they must only run on non-realtime
+/// threads) and bracket their writes with two `generation` increments: odd
+/// while writing, even when done. The audio thread calls [`snapshot`]
+/// (lock-free, allocation-free). On `None` (a write in progress, or one
+/// finished mid-read) it keeps its previous params and retries on the next
+/// callback; it re-applies only when `generation` differs from the last one
+/// applied.
+///
+/// `mode` is a standalone atomic outside the seqlock, so the audio thread's
+/// watchdog can write `Mode::Off` without locking.
+///
+/// [`snapshot`]: Self::snapshot
 #[derive(Debug)]
 pub struct SharedParams {
     mode: AtomicU8,
+    writer: Mutex<()>,
+    generation: AtomicU64,
     max_distance_cm: AtomicF32,
     noise_strength: AtomicF32,
     range_db: AtomicF32,
-    /// True when the gate fully mutes (`range_db() == None`).
+    /// True when the gate fully mutes (`range_db == None`).
     mute: AtomicBool,
     cal_level_db: AtomicF32,
     cal_distance_cm: AtomicF32,
     cal_noise_floor_db: AtomicF32,
     has_calibration: AtomicBool,
-    generation: AtomicU64,
 }
 
 impl Default for SharedParams {
@@ -56,6 +81,8 @@ impl SharedParams {
     pub fn new() -> Self {
         Self {
             mode: AtomicU8::new(0),
+            writer: Mutex::new(()),
+            generation: AtomicU64::new(0),
             max_distance_cm: AtomicF32::new(30.0),
             noise_strength: AtomicF32::new(0.4),
             range_db: AtomicF32::new(-60.0),
@@ -64,55 +91,99 @@ impl SharedParams {
             cal_distance_cm: AtomicF32::new(0.0),
             cal_noise_floor_db: AtomicF32::new(0.0),
             has_calibration: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
         }
     }
 
-    fn bump(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
+    /// Runs `write` as one seqlock write section.
+    fn write(&self, write: impl FnOnce(&Self)) {
+        let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        self.generation.fetch_add(1, R); // odd: write in progress
+        fence(Ordering::Release);
+        write(self);
+        self.generation.fetch_add(1, Ordering::Release); // even: done
     }
 
-    /// Changes whenever any setter ran; compare with the last value seen.
+    /// Generation of the last completed write (odd while one is running).
+    /// Cheap pre-check before calling [`snapshot`](Self::snapshot).
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// A consistent copy of the multi-field params, or `None` when a write
+    /// overlapped the read (retry next callback). Lock-free, no allocation.
+    pub fn snapshot(&self) -> Option<ParamsSnapshot> {
+        let g1 = self.generation.load(Ordering::Acquire);
+        if g1 & 1 == 1 {
+            return None;
+        }
+        let max_distance_cm = self.max_distance_cm.load();
+        let noise_strength = self.noise_strength.load();
+        let range_db = (!self.mute.load(R)).then(|| self.range_db.load());
+        let calibration = self.has_calibration.load(R).then(|| Calibration {
+            level_db: self.cal_level_db.load(),
+            distance_cm: self.cal_distance_cm.load(),
+            noise_floor_db: self.cal_noise_floor_db.load(),
+        });
+        fence(Ordering::Acquire);
+        if self.generation.load(R) != g1 {
+            return None;
+        }
+        Some(ParamsSnapshot {
+            max_distance_cm,
+            noise_strength,
+            range_db,
+            calibration,
+            generation: g1,
+        })
+    }
+
     pub fn mode(&self) -> Mode {
-        match self.mode.load(R) {
+        match self.mode.load(Ordering::Acquire) {
             1 => Mode::Normal,
             _ => Mode::Off,
         }
     }
+    /// Lock-free; callable from the audio thread.
     pub fn set_mode(&self, mode: Mode) {
-        self.mode.store(if mode == Mode::Normal { 1 } else { 0 }, R);
-        self.bump();
+        self.mode
+            .store(if mode == Mode::Normal { 1 } else { 0 }, Ordering::Release);
     }
 
-    pub fn max_distance_cm(&self) -> f32 {
-        self.max_distance_cm.load()
-    }
     pub fn set_max_distance_cm(&self, v: f32) {
-        self.max_distance_cm.store(v);
-        self.bump();
+        self.write(|p| p.max_distance_cm.store(v));
     }
 
-    pub fn noise_strength(&self) -> f32 {
-        self.noise_strength.load()
-    }
     pub fn set_noise_strength(&self, v: f32) {
-        self.noise_strength.store(v);
-        self.bump();
+        self.write(|p| p.noise_strength.store(v));
     }
 
     /// Gate attenuation in dB; `None` means full mute.
-    pub fn range_db(&self) -> Option<f32> {
-        if self.mute.load(R) {
-            None
-        } else {
-            Some(self.range_db.load())
-        }
-    }
     pub fn set_range_db(&self, v: Option<f32>) {
+        self.write(|p| p.store_range(v));
+    }
+
+    pub fn set_calibration(&self, cal: Option<Calibration>) {
+        self.write(|p| p.store_calibration(cal));
+    }
+
+    /// Replaces the whole group in one write, so a snapshot never shows part
+    /// of the new set with part of the old.
+    pub fn set_all(
+        &self,
+        max_distance_cm: f32,
+        noise_strength: f32,
+        range_db: Option<f32>,
+        calibration: Option<Calibration>,
+    ) {
+        self.write(|p| {
+            p.max_distance_cm.store(max_distance_cm);
+            p.noise_strength.store(noise_strength);
+            p.store_range(range_db);
+            p.store_calibration(calibration);
+        });
+    }
+
+    fn store_range(&self, v: Option<f32>) {
         match v {
             Some(db) => {
                 self.range_db.store(db);
@@ -120,20 +191,9 @@ impl SharedParams {
             }
             None => self.mute.store(true, R),
         }
-        self.bump();
     }
 
-    pub fn calibration(&self) -> Option<Calibration> {
-        if !self.has_calibration.load(R) {
-            return None;
-        }
-        Some(Calibration {
-            level_db: self.cal_level_db.load(),
-            distance_cm: self.cal_distance_cm.load(),
-            noise_floor_db: self.cal_noise_floor_db.load(),
-        })
-    }
-    pub fn set_calibration(&self, cal: Option<Calibration>) {
+    fn store_calibration(&self, cal: Option<Calibration>) {
         match cal {
             Some(c) => {
                 self.cal_level_db.store(c.level_db);
@@ -143,13 +203,12 @@ impl SharedParams {
             }
             None => self.has_calibration.store(false, R),
         }
-        self.bump();
     }
 }
 
 /// Live meter values written by the audio thread, read by the UI thread,
 /// plus xrun counters (counted, never logged, in callbacks).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SharedMeter {
     level_db: AtomicF32,
     threshold_db: AtomicF32,
@@ -158,6 +217,20 @@ pub struct SharedMeter {
     has_distance: AtomicBool,
     underruns: AtomicU64,
     overruns: AtomicU64,
+}
+
+impl Default for SharedMeter {
+    fn default() -> Self {
+        Self {
+            level_db: AtomicF32::new(-120.0),
+            threshold_db: AtomicF32::new(-120.0),
+            gate_open: AtomicBool::new(false),
+            distance_cm: AtomicF32::new(0.0),
+            has_distance: AtomicBool::new(false),
+            underruns: AtomicU64::new(0),
+            overruns: AtomicU64::new(0),
+        }
+    }
 }
 
 impl SharedMeter {
@@ -207,15 +280,18 @@ pub enum EngineStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     #[test]
     fn params_round_trip() {
         let p = SharedParams::new();
         assert_eq!(p.mode(), Mode::Off);
-        assert_eq!(p.max_distance_cm(), 30.0);
-        assert_eq!(p.noise_strength(), 0.4);
-        assert_eq!(p.range_db(), None);
-        assert_eq!(p.calibration(), None);
+        let s = p.snapshot().unwrap();
+        assert_eq!(s.max_distance_cm, 30.0);
+        assert_eq!(s.noise_strength, 0.4);
+        assert_eq!(s.range_db, None);
+        assert_eq!(s.calibration, None);
 
         p.set_mode(Mode::Normal);
         p.set_max_distance_cm(55.5);
@@ -227,31 +303,33 @@ mod tests {
             noise_floor_db: -61.25,
         };
         p.set_calibration(Some(cal));
+        let s = p.snapshot().unwrap();
         assert_eq!(p.mode(), Mode::Normal);
-        assert_eq!(p.max_distance_cm(), 55.5);
-        assert_eq!(p.noise_strength(), 0.75);
-        assert_eq!(p.range_db(), Some(-35.0));
-        assert_eq!(p.calibration(), Some(cal));
+        assert_eq!(s.max_distance_cm, 55.5);
+        assert_eq!(s.noise_strength, 0.75);
+        assert_eq!(s.range_db, Some(-35.0));
+        assert_eq!(s.calibration, Some(cal));
 
         p.set_range_db(None);
         p.set_calibration(None);
         p.set_mode(Mode::Off);
-        assert_eq!(p.range_db(), None);
-        assert_eq!(p.calibration(), None);
+        let s = p.snapshot().unwrap();
+        assert_eq!(s.range_db, None);
+        assert_eq!(s.calibration, None);
         assert_eq!(p.mode(), Mode::Off);
     }
 
     #[test]
-    fn every_setter_bumps_generation() {
+    fn generation_is_even_after_each_setter_and_advances() {
         let p = SharedParams::new();
         let mut last = p.generation();
+        assert_eq!(last, 0);
         let mut check = |p: &SharedParams| {
             let g = p.generation();
-            assert!(g > last);
+            assert!(g > last && g % 2 == 0);
+            assert_eq!(p.snapshot().unwrap().generation, g);
             last = g;
         };
-        p.set_mode(Mode::Normal);
-        check(&p);
         p.set_max_distance_cm(40.0);
         check(&p);
         p.set_noise_strength(0.1);
@@ -263,24 +341,108 @@ mod tests {
     }
 
     #[test]
-    fn params_visible_across_threads() {
-        use std::sync::Arc;
+    fn mode_does_not_touch_generation() {
+        let p = SharedParams::new();
+        p.set_mode(Mode::Normal);
+        assert_eq!(p.generation(), 0);
+    }
+
+    /// Writes two internally consistent configurations alternately (each in
+    /// one `set_all`) while a reader spins; every successful snapshot must be
+    /// exactly one of them, never a mix.
+    #[test]
+    fn snapshot_never_mixes_configurations() {
+        fn config(base: f32) -> (f32, f32, Option<f32>, Option<Calibration>) {
+            (
+                base * 10.0,
+                base * 0.1,
+                if base == 1.0 {
+                    None
+                } else {
+                    Some(-base * 20.0)
+                },
+                Some(Calibration {
+                    level_db: -base,
+                    distance_cm: base * 15.0,
+                    noise_floor_db: -base * 50.0,
+                }),
+            )
+        }
+        let apply = |p: &SharedParams, base: f32| {
+            let (d, n, r, c) = config(base);
+            p.set_all(d, n, r, c);
+        };
+        let (a, b) = (config(1.0), config(2.0));
+
         let p = Arc::new(SharedParams::new());
-        let q = p.clone();
-        let t = std::thread::spawn(move || {
-            q.set_max_distance_cm(77.0);
-            q.set_mode(Mode::Normal);
-        });
-        t.join().unwrap();
-        assert!(p.generation() > 0);
-        assert_eq!(p.max_distance_cm(), 77.0);
-        assert_eq!(p.mode(), Mode::Normal);
+        apply(&p, 1.0);
+        let done = Arc::new(AtomicBool::new(false));
+
+        let reader = {
+            let (p, done) = (p.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut ok = 0u64;
+                while !done.load(Ordering::Acquire) {
+                    if let Some(s) = p.snapshot() {
+                        let got = (
+                            s.max_distance_cm,
+                            s.noise_strength,
+                            s.range_db,
+                            s.calibration,
+                        );
+                        assert!(got == a || got == b, "mixed snapshot {got:?}");
+                        assert!(s.calibration.unwrap().distance_cm > 0.0);
+                        assert_eq!(s.generation % 2, 0);
+                        ok += 1;
+                    }
+                }
+                ok
+            })
+        };
+        for i in 0..200_000 {
+            apply(&p, if i % 2 == 0 { 2.0 } else { 1.0 });
+        }
+        done.store(true, Ordering::Release);
+        assert!(reader.join().unwrap() > 0, "reader never got a snapshot");
+    }
+
+    /// The scenario from review: has_calibration must never be visible with
+    /// zeroed fields. Alternates None and Some while a reader spins.
+    #[test]
+    fn calibration_never_seen_half_written() {
+        let p = Arc::new(SharedParams::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (p, done) = (p.clone(), done.clone());
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    if let Some(s) = p.snapshot() {
+                        if let Some(c) = s.calibration {
+                            assert!(c.distance_cm > 0.0, "zeroed calibration seen: {c:?}");
+                        }
+                    }
+                }
+            })
+        };
+        let cal = Calibration {
+            level_db: -20.0,
+            distance_cm: 15.0,
+            noise_floor_db: -60.0,
+        };
+        for i in 0..200_000 {
+            p.set_calibration(if i % 2 == 0 { Some(cal) } else { None });
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
     }
 
     #[test]
     fn meter_round_trip_and_counters() {
         let m = SharedMeter::new();
-        assert_eq!(m.snapshot().distance_cm, None);
+        let s = m.snapshot();
+        assert_eq!((s.level_db, s.threshold_db), (-120.0, -120.0));
+        assert!(!s.gate_open);
+        assert_eq!(s.distance_cm, None);
         m.store(&MeterSnapshot {
             level_db: -30.5,
             threshold_db: -40.0,
