@@ -100,6 +100,29 @@ impl NoiseSuppressor {
         self.floor = db_to_lin(-25.0 * s);
     }
 
+    /// Clears the stream state (input ring, overlap-add, output queue and
+    /// gains) but keeps the learned noise profile, so a new run starts
+    /// suppressing at once.
+    pub fn restart(&mut self) {
+        self.in_ring.fill(0.0);
+        self.in_pos = 0;
+        self.hop_count = 0;
+        self.gain.fill(1.0);
+        self.ola.fill(0.0);
+        self.queue.fill(0.0);
+        self.q_head = 0;
+        // The first frame finalizes `HOP` samples that precede the stream
+        // start; `HOP` samples of preloaded silence plus those give the
+        // constant `LATENCY` delay and guarantee the queue never runs dry.
+        self.q_len = HOP;
+    }
+
+    /// Sum of the learned noise power over all bins.
+    #[cfg(test)]
+    pub(crate) fn noise_profile_energy(&self) -> f32 {
+        self.noise.iter().sum()
+    }
+
     fn push_queue(&mut self, v: f32) {
         let idx = (self.q_head + self.q_len) % QUEUE;
         self.queue[idx] = v;
@@ -194,18 +217,8 @@ impl Stage for NoiseSuppressor {
     }
 
     fn reset(&mut self) {
-        self.in_ring.fill(0.0);
-        self.in_pos = 0;
-        self.hop_count = 0;
         self.noise.fill(0.0);
-        self.gain.fill(1.0);
-        self.ola.fill(0.0);
-        self.queue.fill(0.0);
-        self.q_head = 0;
-        // The first frame finalizes `HOP` samples that precede the stream
-        // start; `HOP` samples of preloaded silence plus those give the
-        // constant `LATENCY` delay and guarantee the queue never runs dry.
-        self.q_len = HOP;
+        self.restart();
     }
 }
 

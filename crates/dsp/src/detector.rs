@@ -95,9 +95,17 @@ impl Detector {
     /// Feeds samples; calls `out_levels` with one level (dBFS) per completed
     /// 1 ms sub-block. A partial sub-block carries over to the next call.
     /// Until the 5 ms window fills, the sub-blocks seen so far are used.
+    /// A non-finite sample counts as 0, and filters whose state goes
+    /// non-finite restart, so one bad sample never latches the levels.
     pub fn push(&mut self, samples: &[f32], out_levels: &mut impl FnMut(f32)) {
         for &s in samples {
-            let y = self.lpf.process(self.hpf.process(f64::from(s)));
+            let x = if s.is_finite() { f64::from(s) } else { 0.0 };
+            let mut y = self.lpf.process(self.hpf.process(x));
+            if !y.is_finite() {
+                self.hpf.reset();
+                self.lpf.reset();
+                y = 0.0;
+            }
             self.acc += y * y;
             self.acc_count += 1;
             if self.acc_count == SUB_BLOCK {
@@ -168,5 +176,17 @@ mod tests {
             chunk = if chunk == 7 { 300 } else { 7 };
         }
         assert_eq!(count, 100);
+    }
+
+    #[test]
+    fn detector_recovers_from_non_finite_samples() {
+        let mut samples = sine(1000.0, 0.5, 4_800);
+        samples[100] = f32::NAN;
+        samples[200] = f32::INFINITY;
+        let out = levels(&samples);
+        assert!(out.iter().all(|l| l.is_finite()), "non-finite level");
+        // 10 ms after the last bad sample the level is that of the tone.
+        let clean = median(levels(&sine(1000.0, 0.5, 4_800)));
+        assert!((out[15] - clean).abs() < 1.0, "{} vs {clean}", out[15]);
     }
 }

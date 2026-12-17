@@ -16,6 +16,12 @@ const SUB_BLOCK: usize = 48;
 /// Detector levels (1 ms each) that `speech_present` holds after the raw
 /// level drops below the gate's close threshold.
 const SPEECH_HOLD_MS: u32 = 100;
+/// Detector levels (1 ms each) per noise-floor slot.
+const FLOOR_SLOT_MS: u32 = 100;
+/// Slots in the noise-floor window: 15 x 100 ms = 1.5 s.
+const FLOOR_SLOTS: usize = 15;
+/// Raw level above the tracked noise floor needed to count as speech.
+const SPEECH_OVER_FLOOR_DB: f32 = 10.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
@@ -54,6 +60,8 @@ pub struct Processor {
     gate_params: GateParams,
     cal: Option<Calibration>,
     speech_detector: Detector,
+    /// Noise floor of the raw detector levels; kept across mode changes.
+    floor: FloorTracker,
     /// Detector levels left in the speech hold.
     speech_hold: u32,
     /// Samples into the current detector sub-block.
@@ -81,6 +89,7 @@ impl Processor {
             gate_params,
             cal: None,
             speech_detector: Detector::new(),
+            floor: FloorTracker::new(),
             speech_hold: 0,
             sub_phase: 0,
             raw: vec![0.0; SUB_BLOCK],
@@ -97,8 +106,10 @@ impl Processor {
         }
         self.target = m;
         match m {
+            // The learned noise profile and the tracked floor are kept: the
+            // room is usually the same, so suppression starts at once.
             Mode::Normal if self.fade == 0 => {
-                self.denoise.reset();
+                self.denoise.restart();
                 self.gate.reset();
                 self.speech_detector.reset();
                 self.speech_hold = 0;
@@ -153,23 +164,37 @@ impl Processor {
     }
 
     /// Updates `speech_present` from the raw piece; a level is emitted when
-    /// the piece completes a sub-block.
+    /// the piece completes a sub-block. Speech needs the gate's close
+    /// threshold and 10 dB over the tracked noise floor, so a steady noise
+    /// near the threshold is still learned by the denoiser.
     fn detect_speech(&mut self, raw: &[f32]) {
         let close_db = self.gate_params.open_threshold_db - self.gate_params.hysteresis_db;
         let mut level = None;
         self.speech_detector.push(raw, &mut |l| level = Some(l));
         if let Some(l) = level {
-            if l >= close_db {
+            self.floor.push(l);
+            let over_floor = self
+                .floor
+                .floor_db()
+                .is_none_or(|f| l >= f + SPEECH_OVER_FLOOR_DB);
+            let speech = l >= close_db && over_floor;
+            if speech {
                 self.speech_hold = SPEECH_HOLD_MS;
             } else {
                 self.speech_hold = self.speech_hold.saturating_sub(1);
             }
-            self.ctx.speech_present = l >= close_db || self.speech_hold > 0;
+            self.ctx.speech_present = speech || self.speech_hold > 0;
         }
     }
 
     /// Runs the pipeline and the mode mix over at most one sub-block.
     fn process_piece(&mut self, block: &mut [f32]) {
+        // A non-finite sample would poison the denoiser's spectra for good.
+        for s in block.iter_mut() {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
         let off = self.target == Mode::Off;
         self.detect_speech(block);
         let settled_normal = !off && self.warmup == 0 && self.fade == FADE;
@@ -221,6 +246,54 @@ impl Processor {
     }
 }
 
+/// Noise floor of the raw detector levels by minimum statistics: the
+/// minimum of each 100 ms slot is kept for the last 15 slots (1.5 s), and
+/// the floor is the lowest of those and of the running slot. It follows a
+/// drop at once and a rise once the quieter slots have aged out (at most
+/// 1.5 s). Allocation-free.
+struct FloorTracker {
+    slots: [f32; FLOOR_SLOTS],
+    pos: usize,
+    filled: usize,
+    current: f32,
+    count: u32,
+}
+
+impl FloorTracker {
+    fn new() -> Self {
+        Self {
+            slots: [f32::INFINITY; FLOOR_SLOTS],
+            pos: 0,
+            filled: 0,
+            current: f32::INFINITY,
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, level_db: f32) {
+        self.current = self.current.min(level_db);
+        self.count += 1;
+        if self.count == FLOOR_SLOT_MS {
+            self.slots[self.pos] = self.current;
+            self.pos = (self.pos + 1) % FLOOR_SLOTS;
+            self.filled = (self.filled + 1).min(FLOOR_SLOTS);
+            self.current = f32::INFINITY;
+            self.count = 0;
+        }
+    }
+
+    /// `None` until the first 100 ms slot is complete.
+    fn floor_db(&self) -> Option<f32> {
+        if self.filled == 0 {
+            return None;
+        }
+        let min = self.slots[..self.filled]
+            .iter()
+            .fold(self.current, |a, &b| a.min(b));
+        Some(min)
+    }
+}
+
 fn idle_ctx() -> BlockContext {
     BlockContext {
         gate_open: false,
@@ -232,7 +305,7 @@ fn idle_ctx() -> BlockContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db_to_lin;
+    use crate::{db_to_lin, lin_to_db, measure_noise_floor_db, rms};
 
     const MAX_BLOCK: usize = 512;
 
@@ -492,6 +565,8 @@ mod tests {
             30.0,
         );
         p.set_mode(Mode::Normal);
+        // A quiet bed first, so the tracked floor is the room's.
+        run(&mut p, &band_level_noise(ms(200), -80.0, 8), 48, |_, _| {});
         let burst: Vec<f32> = noise(ms(200), 9).iter().map(|x| x * 0.5).collect();
         run(&mut p, &burst, 48, |_, _| {});
         assert!(p.ctx.speech_present);
@@ -503,5 +578,164 @@ mod tests {
         let last = present.iter().rposition(|&x| x).expect("held");
         // The 5 ms detector window plus the 100 ms hold.
         assert!((100..=110).contains(&last), "held for {last} ms");
+    }
+
+    /// White noise whose speech-band detector level (median) is `db`.
+    fn band_level_noise(n: usize, db: f32, seed: u64) -> Vec<f32> {
+        let x = noise(n, seed);
+        let g = db_to_lin(db - measure_noise_floor_db(&x));
+        x.iter().map(|s| s * g).collect()
+    }
+
+    /// Steady fan-like noise at a speech-band level of `noise_db`, 3 s
+    /// alone, then four near-speech bursts (speech-band level of the
+    /// calibration, -30 dBFS at 15 cm), then 3 s of noise alone. Returns
+    /// the gate-open fraction from 1 s after the last burst and the noise
+    /// suppression (input minus output RMS) over the same tail.
+    fn noise_probe(noise_db: f32, max_cm: f32, block: usize) -> (f32, f32) {
+        let cal = Calibration {
+            level_db: -30.0,
+            distance_cm: 15.0,
+            noise_floor_db: noise_db,
+        };
+        let mut p = Processor::new(MAX_BLOCK);
+        p.set_calibration(Some(cal), max_cm);
+        p.set_mode(Mode::Normal);
+        let (lead, period, bursts) = (ms(3_000), ms(500), 4);
+        let speech_end = lead + bursts * period;
+        let n = speech_end + ms(3_000);
+        let mut input = band_level_noise(n, noise_db, 0x5eed);
+        let voice = band_level_noise(n, -30.0, 0xbeef);
+        for b in 0..bursts {
+            let t = lead + b * period;
+            for i in t..t + ms(200) {
+                input[i] += voice[i];
+            }
+        }
+        let mut out = input.clone();
+        let mut open = Vec::new();
+        for chunk in out.chunks_mut(block) {
+            p.process(chunk);
+            open.push((p.meter().gate_open, chunk.len()));
+        }
+        let tail = speech_end + ms(1_000);
+        let mut pos = 0;
+        let (mut open_n, mut total) = (0, 0);
+        for (o, len) in open {
+            if pos >= tail {
+                total += len;
+                if o {
+                    open_n += len;
+                }
+            }
+            pos += len;
+        }
+        let d_in = lin_to_db(rms(&input[tail..n - LAT]));
+        let d_out = lin_to_db(rms(&out[tail + LAT..]));
+        (open_n as f32 / total as f32, d_in - d_out)
+    }
+
+    const LAT: usize = 480;
+
+    #[test]
+    fn steady_noise_just_under_close_threshold_is_learned_and_gated() {
+        // Open at -36.0 dB, close at -40.0 dB; the noise sits just under.
+        let close = open_threshold_db(
+            &Calibration {
+                level_db: -30.0,
+                distance_cm: 15.0,
+                noise_floor_db: -60.0,
+            },
+            30.0,
+        ) - GateParams::default().hysteresis_db;
+        // Measured as the median detector level, the lock-out shows up to
+        // about 0.8 dB under the close threshold; check both sides of it.
+        for under in [0.5, 1.0] {
+            for block in [48, 512] {
+                let (open, suppressed) = noise_probe(close - under, 30.0, block);
+                assert!(
+                    open == 0.0,
+                    "{under} dB under, block {block}: gate open {open:.2} of the tail"
+                );
+                assert!(
+                    suppressed >= 6.0,
+                    "{under} dB under, block {block}: suppressed {suppressed:.1} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reviewer_fan_noise_probes_are_suppressed() {
+        for (noise_db, max_cm) in [(-54.6, 150.0), (-46.6, 60.0), (-40.6, 30.0)] {
+            let (open, suppressed) = noise_probe(noise_db, max_cm, 48);
+            assert!(
+                open < 0.05,
+                "noise {noise_db} max {max_cm}: gate open {open:.2} of the tail"
+            );
+            assert!(
+                suppressed >= 6.0,
+                "noise {noise_db} max {max_cm}: suppressed {suppressed:.1} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn noise_profile_survives_off_normal_toggle() {
+        let mut p = calibrated();
+        p.set_mode(Mode::Normal);
+        run(
+            &mut p,
+            &band_level_noise(ms(2_000), -70.0, 4),
+            48,
+            |_, _| {},
+        );
+        p.set_mode(Mode::Off);
+        run(&mut p, &vec![0.0; ms(30)], 48, |_, _| {});
+        let learned = p.denoise.noise_profile_energy();
+        assert!(learned > 0.0);
+        p.set_mode(Mode::Normal);
+        assert_eq!(p.denoise.noise_profile_energy(), learned);
+        assert!(p.floor.floor_db().is_some(), "tracked floor kept");
+    }
+
+    #[test]
+    fn non_finite_input_does_not_latch_the_pipeline() {
+        let clean = {
+            let mut p = calibrated();
+            p.set_mode(Mode::Normal);
+            run(&mut p, &sine(ms(400)), 48, |_, _| {})
+        };
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut p = calibrated();
+            p.set_mode(Mode::Normal);
+            let mut input = sine(ms(400));
+            input[ms(200)] = bad;
+            let mut open_after = Vec::new();
+            let out = run(&mut p, &input, 48, |p, i| {
+                open_after.push((i, p.meter().gate_open))
+            });
+            assert!(
+                out.iter().all(|x| x.is_finite()),
+                "{bad}: non-finite output"
+            );
+            // The gate is open again within 10 ms of the bad sample and
+            // the signal comes through.
+            assert!(
+                open_after
+                    .iter()
+                    .filter(|(i, _)| *i >= 211)
+                    .all(|(_, o)| *o),
+                "{bad}: gate did not recover"
+            );
+            let (got, want) = (
+                lin_to_db(rms(&out[ms(300)..])),
+                lin_to_db(rms(&clean[ms(300)..])),
+            );
+            assert!(
+                (got - want).abs() < 1.0,
+                "{bad}: output {got} dB vs {want} dB"
+            );
+        }
     }
 }
