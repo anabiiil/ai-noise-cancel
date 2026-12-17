@@ -22,7 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anc_dsp::{MeterSnapshot, Mode, Processor, SAMPLE_RATE};
+use anc_dsp::{
+    lin_to_db, open_threshold_db, Calibration, MeterSnapshot, Mode, Processor, SAMPLE_RATE,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
@@ -171,6 +173,28 @@ pub struct StreamInfo {
     pub target_fill: usize,
 }
 
+/// Meter values while the processor is Off: the raw block level
+/// (`sum_sq` over `n` samples, in dBFS), the gate shown closed, no distance,
+/// and the calibrated threshold (or -120 dB without a calibration).
+fn off_meter(
+    sum_sq: f64,
+    n: usize,
+    cal: Option<Calibration>,
+    max_distance_cm: f32,
+) -> MeterSnapshot {
+    let rms = if n == 0 {
+        0.0
+    } else {
+        (sum_sq / n as f64).sqrt() as f32
+    };
+    MeterSnapshot {
+        level_db: lin_to_db(rms),
+        threshold_db: cal.map_or(-120.0, |c| open_threshold_db(&c, max_distance_cm)),
+        gate_open: false,
+        distance_cm: None,
+    }
+}
+
 fn to_48k(frames: usize, rate: u32) -> usize {
     (frames as u64 * SR as u64 / rate.max(1) as u64) as usize
 }
@@ -194,6 +218,9 @@ struct InputPath {
     buf: Vec<f32>,
     processor: Processor,
     last_generation: u64,
+    /// Last applied calibration and max distance, for the Off meter.
+    cal: Option<Calibration>,
+    max_distance_cm: f32,
     watch: OverrunWatch,
     /// Budget multiplier; 1 in production, 0 in tests to force overruns.
     budget_scale: f64,
@@ -249,6 +276,8 @@ impl InputPath {
             buf: vec![0.0; buf_len],
             processor: Processor::new(MAX_PIECE),
             last_generation: u64::MAX,
+            cal: None,
+            max_distance_cm: 30.0,
             watch: OverrunWatch::new(3, Duration::from_secs(1)),
             budget_scale: 1.0,
             ring,
@@ -269,6 +298,8 @@ impl InputPath {
                 self.processor.set_gate_range(p.range_db);
                 self.processor.set_noise_strength(p.noise_strength);
                 self.last_generation = p.generation;
+                self.cal = p.calibration;
+                self.max_distance_cm = p.max_distance_cm;
             }
         }
         let wanted = if self.shared.bypass.load(Ordering::Acquire) {
@@ -291,6 +322,8 @@ impl InputPath {
         self.apply_params();
 
         let mut dsp_time = Duration::ZERO;
+        let mut sum_sq = 0.0f64;
+        let mut n_raw = 0usize;
         let piece = MAX_PIECE * self.channels;
         for chunk in data.chunks(piece) {
             let n = chunk.len() / self.channels;
@@ -301,6 +334,8 @@ impl InputPath {
                 // Raw input, before the in-place processing.
                 self.capture.push_slice(block);
             }
+            sum_sq += block.iter().map(|&x| f64::from(x * x)).sum::<f64>();
+            n_raw += len;
             let t0 = Instant::now();
             self.processor.process(block);
             dsp_time += t0.elapsed();
@@ -321,7 +356,12 @@ impl InputPath {
             self.processor.set_mode(Mode::Off);
         }
 
-        self.shared.meter.store(&self.processor.meter());
+        let meter = if self.processor.mode() == Mode::Off {
+            off_meter(sum_sq, n_raw, self.cal, self.max_distance_cm)
+        } else {
+            self.processor.meter()
+        };
+        self.shared.meter.store(&meter);
         let latency = match self.processor.latency_samples() {
             0 if self.processor.mode() == Mode::Normal => NORMAL_LATENCY,
             l => l,
@@ -1325,6 +1365,46 @@ mod tests {
         path.render(&mut data);
         assert!(shared.ring_fill.load(R) <= TARGET_FILL);
         assert_eq!(shared.meter.overruns(), 1);
+    }
+
+    #[test]
+    fn off_meter_values() {
+        // 0.5-amplitude square wave: RMS 0.5 = -6.02 dBFS.
+        let m = off_meter(0.25 * 480.0, 480, None, 30.0);
+        assert!((m.level_db + 6.0206).abs() < 1e-3, "{}", m.level_db);
+        assert_eq!(
+            (m.threshold_db, m.gate_open, m.distance_cm),
+            (-120.0, false, None)
+        );
+        let m = off_meter(0.0, 0, Some(CAL), 30.0);
+        assert_eq!(m.level_db, -120.0);
+        assert_eq!(m.threshold_db, open_threshold_db(&CAL, 30.0));
+        assert_eq!(m.distance_cm, None);
+    }
+
+    #[test]
+    fn off_mode_meters_raw_level_and_passes_audio_bit_exact() {
+        let (mut rig, mut ring) = input_rig(1, 48_000);
+        let mut block = [0.0f32; 480];
+        sine(1000.0, 48_000, 0, &mut block);
+        rig.input.process(&block);
+        let m = rig.shared.meter.snapshot();
+        // 0.5-amplitude sine: RMS 0.3536 = -9.03 dBFS.
+        assert!((m.level_db + 9.03).abs() < 0.05, "{}", m.level_db);
+        assert_eq!(
+            (m.threshold_db, m.gate_open, m.distance_cm),
+            (-120.0, false, None)
+        );
+        let mut out = [0.0f32; 480];
+        assert_eq!(ring.pop_slice(&mut out), 480);
+        assert_eq!(out, block, "Off must be bit-exact passthrough");
+
+        rig.params.set_all(60.0, 0.4, None, Some(CAL));
+        rig.input.process(&block);
+        let m = rig.shared.meter.snapshot();
+        assert_eq!(m.threshold_db, open_threshold_db(&CAL, 60.0));
+        assert!((m.level_db + 9.03).abs() < 0.05);
+        assert!(!m.gate_open);
     }
 
     #[test]
