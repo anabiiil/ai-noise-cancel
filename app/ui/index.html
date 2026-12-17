@@ -2,8 +2,235 @@
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>AI Noise Cancel</title>
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <div class="app">
+    <header class="topbar">
+      <h1 data-t="appTitle"></h1>
+      <span id="chip" class="chip" role="status"></span>
+    </header>
+
+    <div id="banners" class="banners">
+      <div id="banner-save" class="banner warn" role="status" hidden>
+        <p data-t="banners.saveBlocked"></p>
+      </div>
+      <div id="banner-auto" class="banner warn" role="alert" hidden>
+        <p data-t="banners.autoBypassed"></p>
+        <button id="btn-resume" type="button" class="btn" data-t="banners.resume"></button>
+      </div>
+      <div id="banner-lost" class="banner danger" role="alert" hidden>
+        <p data-t="banners.deviceLost"></p>
+      </div>
+    </div>
+
+    <div id="notice" class="notice" role="alert" hidden>
+      <p id="notice-text"></p>
+      <button id="notice-close" type="button" class="btn-icon" data-t-aria="notice.close">&times;</button>
+    </div>
+
+    <!-- Setup: no virtual mic -->
+    <section id="screen-setup" class="screen narrow" aria-labelledby="setup-title" hidden>
+      <h2 id="setup-title" data-t="setup.title"></h2>
+      <p class="lead" data-t="setup.lead"></p>
+
+      <div class="cards-2">
+        <div id="setup-mac" class="card">
+          <h3 data-t="setup.macTitle"></h3>
+          <span class="badge" data-t="setup.recommended" data-platform-badge="mac" hidden></span>
+          <p><a id="link-mac" class="ext" href="#"></a></p>
+          <button type="button" class="btn small" data-copy="link-mac" data-t="setup.copyLink"></button>
+        </div>
+        <div id="setup-win" class="card">
+          <h3 data-t="setup.winTitle"></h3>
+          <span class="badge" data-t="setup.recommended" data-platform-badge="win" hidden></span>
+          <p><a id="link-win" class="ext" href="#"></a></p>
+          <button type="button" class="btn small" data-copy="link-win" data-t="setup.copyLink"></button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 data-t="setup.howTitle"></h3>
+        <ol id="setup-steps" class="steps"></ol>
+      </div>
+
+      <div class="actions">
+        <button id="btn-recheck" type="button" class="btn primary" data-t="setup.recheck"></button>
+        <p id="setup-feedback" class="feedback" role="status"></p>
+      </div>
+    </section>
+
+    <!-- First run -->
+    <section id="screen-firstrun" class="screen narrow" aria-labelledby="firstrun-title" hidden>
+      <h2 id="firstrun-title" data-t="firstRun.title"></h2>
+      <div class="card">
+        <h3 data-t="firstRun.hotkeyLead"></h3>
+        <p><kbd id="firstrun-hotkey" class="kbd"></kbd></p>
+        <p class="muted" data-t="firstRun.hotkeyNote"></p>
+      </div>
+      <div class="card caution">
+        <h3 data-t="firstRun.crashTitle"></h3>
+        <p data-t="firstRun.crashBody"></p>
+      </div>
+      <div class="card">
+        <h3 data-t="firstRun.trayTitle"></h3>
+        <p data-t="firstRun.trayBody"></p>
+      </div>
+      <div class="actions">
+        <button id="btn-ack" type="button" class="btn primary" data-t="firstRun.ok"></button>
+      </div>
+    </section>
+
+    <!-- Main -->
+    <main id="screen-main" class="screen main-grid" hidden>
+      <div class="col">
+        <section class="card o-mode" aria-labelledby="mode-title">
+          <h2 id="mode-title" data-t="mode.title"></h2>
+          <fieldset class="seg" id="mode-group">
+            <legend class="sr-only" data-t="mode.title"></legend>
+            <label class="seg-item">
+              <input type="radio" name="mode" value="Off" id="mode-off">
+              <span data-t="mode.off"></span>
+            </label>
+            <label class="seg-item">
+              <input type="radio" name="mode" value="Normal" id="mode-normal">
+              <span data-t="mode.normal"></span>
+            </label>
+            <label class="seg-item">
+              <input type="radio" name="mode" value="AI" id="mode-ai" disabled>
+              <span><span data-t="mode.ai"></span> <small class="soon" data-t="mode.soon"></small></span>
+            </label>
+          </fieldset>
+          <p id="mode-hint" class="hint" aria-live="polite"></p>
+        </section>
+
+        <section class="card o-cal" aria-labelledby="cal-title">
+          <h2 id="cal-title" data-t="cal.title"></h2>
+          <p class="muted" data-t="cal.intro"></p>
+          <p id="cal-status" class="cal-status"></p>
+
+          <div id="cal-nameonly" class="prompt" role="group" aria-labelledby="cal-nameonly-text" hidden>
+            <p id="cal-nameonly-text" data-t="cal.nameOnlyPrompt"></p>
+            <div class="row">
+              <button id="btn-nameonly-redo" type="button" class="btn primary small" data-t="cal.nameOnlyRedo"></button>
+              <button id="btn-nameonly-keep" type="button" class="btn small" data-t="cal.nameOnlyKeep"></button>
+            </div>
+          </div>
+
+          <div id="cal-progress" class="progress" hidden>
+            <p id="cal-progress-text" class="progress-text" role="status"></p>
+            <div class="progress-track" aria-hidden="true"><div id="cal-progress-bar" class="progress-bar"></div></div>
+          </div>
+          <p id="cal-info" class="feedback ok" role="status"></p>
+          <p id="cal-error" class="feedback err" role="alert"></p>
+          <div class="cal-step">
+            <h3 data-t="cal.step1"></h3>
+            <button id="btn-cal-silence" type="button" class="btn" data-t="cal.silenceButton"></button>
+          </div>
+          <div class="cal-step">
+            <h3 data-t="cal.step2"></h3>
+            <div class="field">
+              <label for="cal-distance" data-t="cal.distanceLabel"></label>
+              <input id="cal-distance" class="input num" type="number" inputmode="decimal" min="5" max="150" step="1" value="15">
+            </div>
+            <button id="btn-cal-speech" type="button" class="btn" data-t="cal.speechButton"></button>
+            <p id="cal-needsilence" class="hint" data-t="cal.needSilenceFirst"></p>
+          </div>
+
+        </section>
+
+        <section class="card o-devices" aria-labelledby="dev-title">
+          <h2 id="dev-title" data-t="devices.title"></h2>
+          <div class="field">
+            <label for="sel-input" data-t="devices.input"></label>
+            <select id="sel-input" class="input"></select>
+          </div>
+          <div id="field-channel" class="field" hidden>
+            <label for="sel-channel" data-t="devices.channel"></label>
+            <select id="sel-channel" class="input"></select>
+          </div>
+          <div class="field">
+            <label for="sel-output" data-t="devices.output"></label>
+            <select id="sel-output" class="input"></select>
+          </div>
+          <p id="devices-status" class="hint" role="status"></p>
+        </section>
+      </div>
+
+      <div class="col">
+        <section class="card o-meter" aria-labelledby="meter-title">
+          <h2 id="meter-title" data-t="meter.title"></h2>
+          <div class="meter-head">
+            <span id="meter-state" class="state-pill"></span>
+            <span id="meter-distance" class="meter-distance"></span>
+          </div>
+          <div id="meter" class="meter" role="meter" aria-valuemin="-80" aria-valuemax="0" aria-valuenow="-80" data-t-aria="meter.levelAria">
+            <div id="meter-fill" class="meter-fill"></div>
+            <div id="meter-threshold" class="meter-threshold" hidden></div>
+          </div>
+          <div class="meter-scale" aria-hidden="true">
+            <span>&minus;80</span><span>&minus;60</span><span>&minus;40</span><span>&minus;20</span><span>0</span>
+          </div>
+          <div class="meter-foot">
+            <span id="meter-level"></span>
+            <span id="meter-threshold-text"></span>
+          </div>
+          <p id="meter-latency" class="latency"></p>
+          <p id="latency-warning" class="latency-warning" role="status" hidden></p>
+        </section>
+
+        <section class="card o-tune" aria-labelledby="tune-title">
+          <h2 id="tune-title" data-t="tune.title"></h2>
+
+          <div class="field">
+            <div class="field-head">
+              <label for="rng-distance" data-t="tune.maxDistance"></label>
+              <output id="out-distance" for="rng-distance" class="value"></output>
+            </div>
+            <input id="rng-distance" class="range" type="range" min="5" max="150" step="1" aria-describedby="help-distance">
+            <p id="help-distance" class="hint" data-t="tune.maxDistanceHelp"></p>
+          </div>
+
+          <div class="field">
+            <div class="field-head">
+              <label for="rng-noise" data-t="tune.noise"></label>
+              <output id="out-noise" for="rng-noise" class="value"></output>
+            </div>
+            <input id="rng-noise" class="range" type="range" min="0" max="1" step="0.05" aria-describedby="help-noise">
+            <p id="help-noise" class="hint" data-t="tune.noiseHelp"></p>
+          </div>
+
+          <div class="field">
+            <label for="sel-range" data-t="tune.range"></label>
+            <select id="sel-range" class="input"></select>
+          </div>
+        </section>
+
+        <section class="card o-general" aria-labelledby="gen-title">
+          <h2 id="gen-title" data-t="general.title"></h2>
+          <div class="field">
+            <span id="hotkey-label" class="label" data-t="general.hotkey"></span>
+            <div class="hotkey-row">
+              <kbd id="hotkey-display" class="kbd" aria-labelledby="hotkey-label"></kbd>
+              <span id="hotkey-badge" class="badge warn" data-t="general.hotkeyInactive" hidden></span>
+              <button id="btn-hotkey" type="button" class="btn small" data-t="general.hotkeyChange"></button>
+            </div>
+            <p id="hotkey-message" class="feedback err" role="alert"></p>
+          </div>
+          <label class="switch">
+            <input id="chk-login" type="checkbox">
+            <span class="switch-track" aria-hidden="true"></span>
+            <span data-t="general.startAtLogin"></span>
+          </label>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="strings.js"></script>
+  <script src="app.js"></script>
 </body>
 </html>

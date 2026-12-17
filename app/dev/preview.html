@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>AI Noise Cancel (preview)</title>
+  <link rel="stylesheet" href="../ui/style.css">
+</head>
+<body>
+  <!--
+    Dev preview only (not shipped). Same markup as ../ui/index.html with a mocked
+    window.__TAURI__. Pick a screen with ?screen=
+      setup | firstrun | main | calibrating | autobypass | devicelost | latency-warn
+      | uncalibrated | nameonly | hotkey-off | saveblocked
+    Serve over http (fetch() is blocked on file://):  cd app && python3 -m http.server 8765
+    then open http://localhost:8765/dev/preview.html?screen=main
+    Dark colours follow the OS/browser prefers-color-scheme.
+  -->
+  <div id="mount"></div>
+  <script src="mock-tauri.js"></script>
+  <script>
+    // Reuse the real markup so the preview cannot drift from index.html.
+    fetch('../ui/index.html').then((r) => r.text()).then((html) => {
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      document.body.innerHTML = doc.body.innerHTML;
+      for (const src of ['../ui/strings.js', '../ui/app.js']) {
+        document.body.appendChild(Object.assign(document.createElement('script'), { src, async: false }));
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,213 @@
+'use strict';
+// Dev-only mock of window.__TAURI__ (not shipped). Returns realistic data for
+// each screen; pick one with ?screen=...  See preview.html for the list.
+(() => {
+  const params = new URLSearchParams(location.search);
+  const screen = params.get('screen') || 'main';
+
+  const dev = (id, name, channels, extra = {}) => ({
+    key: { id, name },
+    channels,
+    sample_rate: 48000,
+    is_virtual_mic: false,
+    ...extra,
+  });
+  const inputs = [
+    dev('in-mbp', 'MacBook Pro Microphone', 1),
+    dev('in-usb', 'USB Audio Interface (Scarlett 2i2)', 2),
+    dev('in-bh', 'BlackHole 2ch', 2, { is_virtual_mic: true }),
+  ];
+  const outputs = [
+    dev('out-spk', 'MacBook Pro Speakers', 2),
+    dev('out-bh', 'BlackHole 2ch', 2, { is_virtual_mic: true }),
+  ];
+  const cal = { level_db: -24.3, distance_cm: 15, noise_floor_db: -58.2 };
+
+  const state = {
+    settings: {
+      version: 1,
+      input: inputs[0].key,
+      output: outputs[1].key,
+      input_channel: null,
+      max_distance_cm: 30,
+      noise_strength: 0.4,
+      gate_range_db: null,
+      hotkey: 'CommandOrControl+Alt+N',
+      last_active_mode: 'Normal',
+      start_at_login: false,
+      first_run_done: true,
+      calibrations: [{ device: inputs[0].key, cal }],
+    },
+    inputs,
+    outputs,
+    has_virtual_mic: true,
+    mode: 'Normal',
+    status: 'Running',
+    calibration: { kind: 'exact', calibration: cal },
+    latency_ms: 11.4,
+    settings_save_blocked: false,
+    hotkey_active: true,
+  };
+
+  switch (screen) {
+    case 'setup':
+      state.has_virtual_mic = false;
+      state.outputs = [outputs[0]];
+      state.settings.output = null;
+      state.status = 'Stopped';
+      state.mode = 'Off';
+      state.latency_ms = 0;
+      break;
+    case 'firstrun':
+      state.settings.first_run_done = false;
+      break;
+    case 'calibrating':
+      state.mode = 'Off';
+      state.calibration = { kind: 'none' };
+      break;
+    case 'autobypass':
+      state.mode = 'Off';
+      state.status = 'AutoBypassed';
+      break;
+    case 'devicelost':
+      state.status = { DeviceLost: { input: true, output: false } };
+      break;
+    case 'latency-warn':
+      state.latency_ms = params.get('ms') ? Number(params.get('ms')) : 27.6;
+      break;
+    case 'uncalibrated':
+      state.mode = 'Off';
+      state.calibration = { kind: 'none' };
+      break;
+    case 'nameonly':
+      state.mode = 'Off';
+      state.calibration = { kind: 'name_only', calibration: cal };
+      break;
+    case 'hotkey-off':
+      state.hotkey_active = false;
+      break;
+    case 'saveblocked':
+      state.settings_save_blocked = true;
+      break;
+    default:
+      break;
+  }
+
+  const listeners = [];
+  const emit = () =>
+    listeners.forEach((fn) =>
+      fn({
+        payload: {
+          mode: state.mode,
+          status: state.status,
+          calibrated: state.calibration.kind === 'exact',
+          normal_available: state.calibration.kind === 'exact' && state.status !== 'Stopped',
+        },
+      }),
+    );
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+
+  // Moving meter: speech bursts near the mic, then quiet/far sounds.
+  const t0 = performance.now();
+  function meter() {
+    const t = (performance.now() - t0) / 1000;
+    const c = state.calibration.kind === 'exact' ? state.calibration.calibration : null;
+    const thr = c
+      ? c.level_db - 20 * Math.log10(state.settings.max_distance_cm / c.distance_cm)
+      : -120;
+    const phase = t % 6;
+    let level = -58 + Math.sin(t * 3) * 1.5;
+    if (phase < 2.5) level = -23 + Math.sin(t * 9) * 4;
+    else if (phase < 4) level = -46 + Math.sin(t * 7) * 3;
+    const open = state.mode === 'Normal' && state.status === 'Running' && level >= thr;
+    const dist = c && level >= c.noise_floor_db + 6 && state.mode === 'Normal'
+      ? c.distance_cm * Math.pow(10, (c.level_db - level) / 20)
+      : null;
+    return { level_db: level, threshold_db: thr, gate_open: open, distance_cm: dist };
+  }
+
+  const handlers = {
+    get_state: () => clone(state),
+    get_meter: () => meter(),
+    set_devices: async ({ input, output, inputChannel }) => {
+      await sleep(600);
+      state.settings.input = input;
+      state.settings.output = output;
+      state.settings.input_channel = inputChannel;
+      state.status = 'Running';
+      emit();
+      return null;
+    },
+    set_mode: async ({ mode }) => {
+      if (mode === 'Normal' && state.calibration.kind !== 'exact') throw 'needs_calibration';
+      state.mode = mode;
+      if (mode === 'Normal') state.status = 'Running';
+      emit();
+      return null;
+    },
+    toggle_bypass: async () => handlers.set_mode({ mode: state.mode === 'Normal' ? 'Off' : 'Normal' }),
+    set_max_distance: async ({ cm }) => { state.settings.max_distance_cm = cm; return null; },
+    set_noise_strength: async ({ s }) => { state.settings.noise_strength = s; return null; },
+    set_gate_range: async ({ db }) => { state.settings.gate_range_db = db; return null; },
+    calibrate_silence: async () => {
+      // "calibrating" holds the call open so a screenshot can catch the progress UI.
+      await sleep(screen === 'calibrating' ? 60000 : 2200);
+      state.pendingFloor = -58.2;
+      return -58.2;
+    },
+    calibrate_speech: async ({ distanceCm }) => {
+      if (state.pendingFloor == null) throw 'needs_silence';
+      await sleep(3200);
+      if (params.get('speech') === 'fail') throw 'not_enough_speech';
+      state.calibration = {
+        kind: 'exact',
+        calibration: { level_db: -24.3, distance_cm: distanceCm, noise_floor_db: state.pendingFloor },
+      };
+      state.pendingFloor = null;
+      emit();
+      return { level_db: -24.3, distance_cm: distanceCm, noise_floor_db: -58.2 };
+    },
+    accept_name_only_calibration: async () => {
+      state.calibration = { kind: 'exact', calibration: state.calibration.calibration };
+      emit();
+      return null;
+    },
+    clear_auto_bypass: async () => { state.status = 'Running'; emit(); return null; },
+    set_hotkey: async ({ accel }) => {
+      if (accel === 'CommandOrControl+Alt+T') throw 'hotkey_unavailable';
+      state.settings.hotkey = accel;
+      state.hotkey_active = true;
+      return null;
+    },
+    set_start_at_login: async ({ on }) => { state.settings.start_at_login = on; return null; },
+    ack_first_run: async () => { state.settings.first_run_done = true; emit(); return null; },
+  };
+
+  window.__TAURI__ = {
+    core: {
+      invoke: async (cmd, args) => {
+        const h = handlers[cmd];
+        if (!h) throw 'internal';
+        return h(args || {});
+      },
+    },
+    event: {
+      listen: async (name, fn) => {
+        if (name === 'state-changed') listeners.push(fn);
+        return () => {};
+      },
+    },
+  };
+
+  // The "calibrating" screen starts the silence capture by itself.
+  if (screen === 'calibrating') {
+    const go = setInterval(() => {
+      const b = document.getElementById('btn-cal-silence');
+      if (b && !b.disabled && !document.getElementById('screen-main').hidden) {
+        clearInterval(go);
+        setTimeout(() => b.click(), 300);
+      }
+    }, 100);
+  }
+})();
