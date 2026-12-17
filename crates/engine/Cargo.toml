@@ -5,7 +5,10 @@ edition = "2021"
 
 [dependencies]
 anc-dsp = { path = "../dsp" }
+anyhow = "1"
 cpal = "0.18"
+ringbuf = "0.6"
+rubato = "5"
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
