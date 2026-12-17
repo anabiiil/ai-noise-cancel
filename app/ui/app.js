@@ -85,6 +85,9 @@
     return 'Stopped';
   };
 
+  /** Devices are saved (committed), so a stopped engine is a failure, not a fresh install. */
+  const devicesCommitted = () => !!(S && S.settings.input && S.settings.output);
+
   /** Same rule as the backend: calibrated (exact) and an engine is running. */
   function computeNormalAvailable() {
     return !!exactCal() && statusKind() !== 'Stopped';
@@ -227,6 +230,8 @@
     $('banner-save').hidden = !S.settings_save_blocked;
     $('banner-auto').hidden = kind !== 'AutoBypassed';
     $('banner-lost').hidden = kind !== 'DeviceLost';
+    $('banner-stopped').hidden = !(kind === 'Stopped' && devicesCommitted());
+    $('btn-retry').disabled = locked();
   }
 
   function renderSetup() {
@@ -326,7 +331,9 @@
     let hint = '';
     if (lock) hint = STR.mode.hintBusy;
     else if (!normalAvailable) {
-      if (statusKind() === 'Stopped') hint = STR.mode.hintNoEngine;
+      if (statusKind() === 'Stopped') {
+        hint = devicesCommitted() ? STR.mode.hintEngineStopped : STR.mode.hintNoEngine;
+      }
       else if (S.calibration.kind === 'name_only') hint = STR.mode.hintNameOnly;
       else hint = STR.mode.hintNeedsCalibration;
     }
@@ -734,6 +741,11 @@
     if (!ok && S) renderMain(true);
   }
 
+  async function retryEngine() {
+    $('btn-retry').disabled = true;
+    await run(() => invoke('retry_engine'));
+  }
+
   async function resumeAfterAutoBypass() {
     const ok = await run(async () => {
       await invoke('clear_auto_bypass');
@@ -882,6 +894,7 @@
     });
 
     $('btn-resume').addEventListener('click', resumeAfterAutoBypass);
+    $('btn-retry').addEventListener('click', retryEngine);
 
     // Mode switch.
     document.querySelectorAll('input[name="mode"]').forEach((r) => {

@@ -39,6 +39,10 @@ pub struct Settings {
 pub struct StoredCalibration {
     pub device: DeviceKey,
     pub cal: Calibration,
+    /// Input channel the calibration was made on; `None` = all channels
+    /// averaged (also what older files without the field mean).
+    #[serde(default)]
+    pub input_channel: Option<usize>,
 }
 
 /// Serializes as `{"kind":"exact","calibration":{..}}`,
@@ -70,18 +74,24 @@ impl Default for Settings {
     }
 }
 
-/// Picks the stored calibration for `device`: an equal id wins; otherwise a
-/// calibration is used only when exactly one stored entry has the same name.
-pub fn match_calibration(s: &Settings, device: &DeviceKey) -> CalibrationMatch {
-    if let Some(c) = s.calibrations.iter().find(|c| c.device.id == device.id) {
+/// Picks the stored calibration for `device` and input `channel` (`None` =
+/// all channels): an equal id wins; otherwise a calibration is used only
+/// when exactly one stored entry has the same name. Only entries made on
+/// the same channel count; another channel is another signal level.
+pub fn match_calibration(
+    s: &Settings,
+    device: &DeviceKey,
+    channel: Option<usize>,
+) -> CalibrationMatch {
+    let mut same_channel = s.calibrations.iter().filter(|c| c.input_channel == channel);
+    if let Some(c) = same_channel.clone().find(|c| c.device.id == device.id) {
         return CalibrationMatch::Exact(c.cal);
     }
     if device.name.is_empty() {
         return CalibrationMatch::None;
     }
-    let mut same_name = s
-        .calibrations
-        .iter()
+    let mut same_name = same_channel
+        .by_ref()
         .filter(|c| c.device.name == device.name);
     match (same_name.next(), same_name.next()) {
         (Some(c), None) => CalibrationMatch::NameOnly(c.cal),
@@ -89,11 +99,26 @@ pub fn match_calibration(s: &Settings, device: &DeviceKey) -> CalibrationMatch {
     }
 }
 
-/// Stores `cal` for `device`, replacing any entry with the same id.
-pub fn upsert_calibration(s: &mut Settings, device: DeviceKey, cal: Calibration) {
-    match s.calibrations.iter_mut().find(|c| c.device.id == device.id) {
-        Some(existing) => *existing = StoredCalibration { device, cal },
-        None => s.calibrations.push(StoredCalibration { device, cal }),
+/// Stores `cal` for `device` and `input_channel`, replacing any entry with
+/// the same id and channel.
+pub fn upsert_calibration(
+    s: &mut Settings,
+    device: DeviceKey,
+    input_channel: Option<usize>,
+    cal: Calibration,
+) {
+    let entry = StoredCalibration {
+        device,
+        cal,
+        input_channel,
+    };
+    match s
+        .calibrations
+        .iter_mut()
+        .find(|c| c.device.id == entry.device.id && c.input_channel == input_channel)
+    {
+        Some(existing) => *existing = entry,
+        None => s.calibrations.push(entry),
     }
 }
 
@@ -284,15 +309,15 @@ mod tests {
     #[test]
     fn match_exact_by_id() {
         let mut s = Settings::default();
-        upsert_calibration(&mut s, key("a", "Mic"), cal(-30.0));
-        upsert_calibration(&mut s, key("b", "Other"), cal(-20.0));
+        upsert_calibration(&mut s, key("a", "Mic"), None, cal(-30.0));
+        upsert_calibration(&mut s, key("b", "Other"), None, cal(-20.0));
         assert_eq!(
-            match_calibration(&s, &key("a", "Mic")),
+            match_calibration(&s, &key("a", "Mic"), None),
             CalibrationMatch::Exact(cal(-30.0))
         );
         // id equal wins even if the name changed
         assert_eq!(
-            match_calibration(&s, &key("a", "Renamed")),
+            match_calibration(&s, &key("a", "Renamed"), None),
             CalibrationMatch::Exact(cal(-30.0))
         );
     }
@@ -300,13 +325,13 @@ mod tests {
     #[test]
     fn match_name_only_when_id_changed() {
         let mut s = Settings::default();
-        upsert_calibration(&mut s, key("a", "Mic"), cal(-30.0));
+        upsert_calibration(&mut s, key("a", "Mic"), None, cal(-30.0));
         assert_eq!(
-            match_calibration(&s, &key("z", "Mic")),
+            match_calibration(&s, &key("z", "Mic"), None),
             CalibrationMatch::NameOnly(cal(-30.0))
         );
         assert_eq!(
-            match_calibration(&s, &key("z", "Nope")),
+            match_calibration(&s, &key("z", "Nope"), None),
             CalibrationMatch::None
         );
     }
@@ -314,15 +339,15 @@ mod tests {
     #[test]
     fn ambiguous_names_match_none() {
         let mut s = Settings::default();
-        upsert_calibration(&mut s, key("a", "Mic"), cal(-30.0));
-        upsert_calibration(&mut s, key("b", "Mic"), cal(-25.0));
+        upsert_calibration(&mut s, key("a", "Mic"), None, cal(-30.0));
+        upsert_calibration(&mut s, key("b", "Mic"), None, cal(-25.0));
         assert_eq!(
-            match_calibration(&s, &key("z", "Mic")),
+            match_calibration(&s, &key("z", "Mic"), None),
             CalibrationMatch::None
         );
         // an exact id match still resolves
         assert_eq!(
-            match_calibration(&s, &key("b", "Mic")),
+            match_calibration(&s, &key("b", "Mic"), None),
             CalibrationMatch::Exact(cal(-25.0))
         );
     }
@@ -330,8 +355,8 @@ mod tests {
     #[test]
     fn upsert_replaces_same_id() {
         let mut s = Settings::default();
-        upsert_calibration(&mut s, key("a", "Mic"), cal(-30.0));
-        upsert_calibration(&mut s, key("a", "Mic (new name)"), cal(-22.0));
+        upsert_calibration(&mut s, key("a", "Mic"), None, cal(-30.0));
+        upsert_calibration(&mut s, key("a", "Mic (new name)"), None, cal(-22.0));
         assert_eq!(s.calibrations.len(), 1);
         assert_eq!(s.calibrations[0].cal, cal(-22.0));
         assert_eq!(s.calibrations[0].device.name, "Mic (new name)");
@@ -354,7 +379,7 @@ mod tests {
             first_run_done: true,
             ..Settings::default()
         };
-        upsert_calibration(&mut s, key("a", "Mic"), cal(-30.0));
+        upsert_calibration(&mut s, key("a", "Mic"), None, cal(-30.0));
         save(&s, &path).unwrap();
         let back = load(&path).settings;
         assert_eq!(
@@ -451,10 +476,12 @@ mod tests {
                 StoredCalibration {
                     device: key("ok", "Ok"),
                     cal: cal(-30.0),
+                    input_channel: None,
                 },
                 StoredCalibration {
                     device: key("nan", "Nan"),
                     cal: cal(f32::NAN),
+                    input_channel: None,
                 },
                 StoredCalibration {
                     device: key("dist0", "D0"),
@@ -463,6 +490,7 @@ mod tests {
                         distance_cm: 0.0,
                         noise_floor_db: -70.0,
                     },
+                    input_channel: None,
                 },
                 StoredCalibration {
                     device: key("distneg", "Dn"),
@@ -471,6 +499,7 @@ mod tests {
                         distance_cm: -5.0,
                         noise_floor_db: -70.0,
                     },
+                    input_channel: None,
                 },
                 StoredCalibration {
                     device: key("floor", "F"),
@@ -479,6 +508,7 @@ mod tests {
                         distance_cm: 15.0,
                         noise_floor_db: f32::NEG_INFINITY,
                     },
+                    input_channel: None,
                 },
             ],
             ..Settings::default()
@@ -532,8 +562,62 @@ mod tests {
     #[test]
     fn empty_device_name_never_name_matches() {
         let mut s = Settings::default();
-        upsert_calibration(&mut s, key("a", ""), cal(-30.0));
-        assert_eq!(match_calibration(&s, &key("z", "")), CalibrationMatch::None);
+        upsert_calibration(&mut s, key("a", ""), None, cal(-30.0));
+        assert_eq!(
+            match_calibration(&s, &key("z", ""), None),
+            CalibrationMatch::None
+        );
+    }
+
+    #[test]
+    fn calibration_is_keyed_with_the_input_channel() {
+        let mut s = Settings::default();
+        upsert_calibration(&mut s, key("a", "Mic"), Some(1), cal(-30.0));
+        assert_eq!(
+            match_calibration(&s, &key("a", "Mic"), Some(1)),
+            CalibrationMatch::Exact(cal(-30.0))
+        );
+        // Another channel, or all channels, is a different signal.
+        assert_eq!(
+            match_calibration(&s, &key("a", "Mic"), Some(0)),
+            CalibrationMatch::None
+        );
+        assert_eq!(
+            match_calibration(&s, &key("a", "Mic"), None),
+            CalibrationMatch::None
+        );
+        // Name-only matching needs the same channel too.
+        assert_eq!(
+            match_calibration(&s, &key("z", "Mic"), Some(1)),
+            CalibrationMatch::NameOnly(cal(-30.0))
+        );
+        assert_eq!(
+            match_calibration(&s, &key("z", "Mic"), None),
+            CalibrationMatch::None
+        );
+        // Each channel keeps its own calibration.
+        upsert_calibration(&mut s, key("a", "Mic"), None, cal(-20.0));
+        assert_eq!(s.calibrations.len(), 2);
+        assert_eq!(
+            match_calibration(&s, &key("a", "Mic"), Some(1)),
+            CalibrationMatch::Exact(cal(-30.0))
+        );
+        assert_eq!(
+            match_calibration(&s, &key("a", "Mic"), None),
+            CalibrationMatch::Exact(cal(-20.0))
+        );
+    }
+
+    #[test]
+    fn stored_calibration_without_channel_means_all_channels() {
+        let json = r#"{"calibrations":[{"device":{"id":"a","name":"Mic"},
+            "cal":{"level_db":-30.0,"distance_cm":15.0,"noise_floor_db":-70.0}}]}"#;
+        let s: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(s.calibrations[0].input_channel, None);
+        assert_eq!(
+            match_calibration(&s, &key("a", "Mic"), None),
+            CalibrationMatch::Exact(cal(-30.0))
+        );
     }
 
     fn list(dir: &Path) -> Vec<String> {

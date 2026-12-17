@@ -615,7 +615,7 @@ docs/manual-test.md, README.md
   get_state() -> AppState { settings, inputs: Vec<DeviceInfo>, outputs: Vec<DeviceInfo>, has_virtual_mic: bool,
                             mode: Mode, status: EngineStatus, calibration: CalibrationMatch, latency_ms: f32 }   // CalibrationMatch derives Serialize (tag = "kind")
   get_meter() -> MeterSnapshot                   // UI polls every 50 ms
-  set_devices(input: DeviceKey, output: DeviceKey, input_channel: Option<usize>)
+  set_devices(input: DeviceKey, output: DeviceKey, input_channel: Option<usize>)   // on a failed start: previous devices restored, nothing saved, error returned
   set_mode(mode: Mode)                           // Normal refused (Err "needs_calibration") without calibration
   toggle_bypass()                                // Off ↔ last_active_mode; same code path as hotkey and tray
   set_max_distance(cm: f32), set_noise_strength(s: f32), set_gate_range(db: Option<f32>)
@@ -623,6 +623,7 @@ docs/manual-test.md, README.md
   calibrate_speech(distance_cm: f32) -> Calibration   // captures 3 s; Err "not_enough_speech"; on success upsert + save
   accept_name_only_calibration()                 // user keeps a NameOnly match instead of recalibrating
   clear_auto_bypass()
+  retry_engine()                                 // start the engine on the saved devices now; Err "devices_missing" / "engine_start_failed" / "busy" (the status watcher also retries every 2 s)
   set_hotkey(accel: String)                      // Err "hotkey_unavailable" if registration fails; old one kept
   set_start_at_login(on: bool)
   ack_first_run()
@@ -634,8 +635,11 @@ docs/manual-test.md, README.md
     without a calibration.
   - A disabled AI item: "ذكاء اصطناعي (قريباً)".
   - Then "فتح النافذة" and "خروج".
-  - The tray tooltip shows the current mode and "تم الإيقاف تلقائياً"
-    when `AutoBypassed`.
+  - A disabled status line on top: "الصوت شغال", "مفيش صوت — الجهاز مش
+    متاح" (Stopped), "المايك أو المخرج مش موجود" (DeviceLost) or
+    "تم الإيقاف تلقائياً" (AutoBypassed).
+  - The tray tooltip shows the current mode and, unless `Running`, the
+    status line in parentheses.
 - **Window close:** `CloseRequested` → `prevent_close()` + `hide()`.
 - **Hotkey:** registered from `settings.hotkey` via
   `tauri-plugin-global-shortcut`; it calls `toggle_bypass`.

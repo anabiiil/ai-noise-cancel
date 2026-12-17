@@ -12,11 +12,12 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use anc_dsp::{measure_noise_floor_db, measure_speech_level_db, Calibration, MeterSnapshot, Mode};
 use anc_engine::{
-    list_inputs, list_outputs, DeviceInfo, DeviceKey, Engine, EngineConfig, EngineStatus,
-    SharedParams,
+    list_inputs, list_outputs, resolve_key, DeviceInfo, DeviceKey, Engine, EngineConfig,
+    EngineStatus, KeyMatch, SharedParams,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -36,6 +37,10 @@ const SPEECH_SECONDS: f32 = 3.0;
 /// Speech must also reach this absolute level: the relative check alone
 /// lets hiss pass when the noise floor reads very low (e.g. -120 dB).
 const MIN_SPEECH_LEVEL_DB: f32 = -70.0;
+/// How often the status watcher retries a missing engine.
+pub const RETRY_EVERY: Duration = Duration::from_secs(2);
+/// Status watcher poll period.
+const WATCH_EVERY: Duration = Duration::from_millis(250);
 
 /// Meter shown while no engine runs (same floor as the engine's own idle meter).
 const SILENT_METER: MeterSnapshot = MeterSnapshot {
@@ -127,7 +132,7 @@ impl AppInner {
 
     pub fn calibration_match(&self) -> CalibrationMatch {
         match &self.settings.input {
-            Some(key) => match_calibration(&self.settings, key),
+            Some(key) => match_calibration(&self.settings, key, self.settings.input_channel),
             None => CalibrationMatch::None,
         }
     }
@@ -229,6 +234,39 @@ impl AppInner {
         Ok(())
     }
 
+    /// Stores a device choice (not saved) and returns the previous one, so
+    /// a choice whose engine cannot start can be put back.
+    fn swap_devices(&mut self, choice: DeviceChoice) -> DeviceChoice {
+        let previous = DeviceChoice {
+            input: self.settings.input.take(),
+            output: self.settings.output.take(),
+            input_channel: self.settings.input_channel,
+        };
+        self.pending_floor_db = None;
+        self.settings.input = choice.input;
+        self.settings.output = choice.output;
+        self.settings.input_channel = choice.input_channel;
+        self.push_params();
+        previous
+    }
+
+    /// Matches the saved devices with the listed ones (see
+    /// [`resolve_saved_devices`]). After a re-key the calibration only
+    /// matches by name, so the mode goes Off and the user is asked; the
+    /// new keys are saved. Returns whether both devices are present.
+    fn resolve_devices(&mut self, inputs: &[DeviceKey], outputs: &[DeviceKey]) -> bool {
+        let r = resolve_saved_devices(&mut self.settings, inputs, outputs);
+        if r.rekeyed {
+            self.pending_floor_db = None;
+            self.params.set_mode(Mode::Off);
+            self.push_params();
+            if let Err(e) = self.save() {
+                eprintln!("cannot save the re-keyed devices: {e}");
+            }
+        }
+        r.present
+    }
+
     fn engine_config(&self) -> Option<EngineConfig> {
         Some(EngineConfig {
             input: self.settings.input.clone()?,
@@ -278,6 +316,70 @@ pub fn next_mode(current: Mode, last_active: Mode, calibrated: bool) -> Mode {
     }
 }
 
+/// A device selection as stored in the settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceChoice {
+    pub input: Option<DeviceKey>,
+    pub output: Option<DeviceKey>,
+    pub input_channel: Option<usize>,
+}
+
+/// What [`resolve_saved_devices`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedDevices {
+    /// Both saved devices are listed now.
+    pub present: bool,
+    /// A saved key was replaced by the current key of its device.
+    pub rekeyed: bool,
+}
+
+/// The one place saved device keys meet the current device lists, through
+/// [`resolve_key`]: an id match is kept as is; a unique name match (the id
+/// changed, e.g. another USB port) is re-keyed to the current device, so
+/// its calibration then matches by name only and the user is asked; a name
+/// shared by two or more devices counts as not present.
+pub fn resolve_saved_devices(
+    s: &mut Settings,
+    inputs: &[DeviceKey],
+    outputs: &[DeviceKey],
+) -> SavedDevices {
+    let mut out = SavedDevices {
+        present: true,
+        rekeyed: false,
+    };
+    for (slot, list) in [(&mut s.input, inputs), (&mut s.output, outputs)] {
+        let Some(key) = slot.as_mut() else {
+            out.present = false;
+            continue;
+        };
+        match resolve_key(key, list) {
+            KeyMatch::Exact(_) => {}
+            KeyMatch::Renamed(i) => {
+                *key = list[i].clone();
+                out.rekeyed = true;
+            }
+            KeyMatch::Missing => out.present = false,
+        }
+    }
+    out
+}
+
+/// The status watcher retries a start when no engine runs although devices
+/// are chosen, nothing else is starting or capturing, and the last attempt
+/// is [`RETRY_EVERY`] old.
+pub fn retry_due(
+    has_engine: bool,
+    busy: bool,
+    devices_chosen: bool,
+    since_last_attempt: Duration,
+) -> bool {
+    !has_engine && !busy && devices_chosen && since_last_attempt >= RETRY_EVERY
+}
+
+fn keys(list: Vec<DeviceInfo>) -> Vec<DeviceKey> {
+    list.into_iter().map(|d| d.key).collect()
+}
+
 fn shared(app: &AppHandle) -> tauri::State<'_, AppShared> {
     app.state::<AppShared>()
 }
@@ -318,32 +420,59 @@ pub fn toggle_bypass_action(app: &AppHandle) -> Result<(), String> {
     result
 }
 
-/// Startup: start the engine in Off when the saved devices are present,
-/// then restore the last active mode if the input has an exact calibration.
+/// Startup: start the engine when the saved devices are present (see
+/// [`try_start`]).
 pub fn startup(app: &AppHandle) {
-    let (inputs, outputs) = (list_inputs(), list_outputs());
-    let present = |list: &[DeviceInfo], key: &Option<DeviceKey>| {
-        key.as_ref().is_some_and(|k| {
-            list.iter()
-                .any(|d| d.key.id == k.id || d.key.name == k.name)
-        })
-    };
-    let devices_present = {
-        let state = shared(app);
-        let inner = state.lock();
-        present(&inputs, &inner.settings.input) && present(&outputs, &inner.settings.output)
-    };
-    if devices_present && restart_engine(app, |_| Ok(())).is_ok() {
-        let state = shared(app);
-        let mut inner = state.lock();
-        if inner.calibrated() && inner.settings.last_active_mode == Mode::Normal {
-            if let Err(e) = inner.set_mode(Mode::Normal) {
-                eprintln!("cannot restore Normal at startup: {e}");
-            }
-        }
+    if let Err(e) = try_start(app) {
+        eprintln!("audio engine not started: {e}");
     }
     // Also when no engine starts: the tray's Normal item must be refreshed.
     notify(app);
+}
+
+/// Starts the engine in Off when none runs and the saved devices are
+/// listed (re-keying them first, see [`resolve_saved_devices`]), then
+/// restores Normal if it was the last active mode and the input has an
+/// exact calibration. Used at startup, by the status watcher's retries and
+/// by `retry_engine`. Does not notify.
+fn try_start(app: &AppHandle) -> Result<(), String> {
+    let (inputs, outputs) = (keys(list_inputs()), keys(list_outputs()));
+    {
+        let state = shared(app);
+        let mut inner = state.lock();
+        if inner.engine.is_some() {
+            return Ok(());
+        }
+        if !inner.resolve_devices(&inputs, &outputs) {
+            return Err("devices_missing".into());
+        }
+    }
+    match restart_engine(app, |inner| {
+        // A user choice may have started one meanwhile.
+        if inner.engine.is_some() {
+            Err("already_running".into())
+        } else {
+            Ok(())
+        }
+    }) {
+        Err(e) if e == "already_running" => return Ok(()),
+        other => other?,
+    }
+    let state = shared(app);
+    let mut inner = state.lock();
+    if inner.calibrated() && inner.settings.last_active_mode == Mode::Normal {
+        if let Err(e) = inner.set_mode(Mode::Normal) {
+            eprintln!("cannot restore Normal: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// After a device comes back the supervisor may have found it by name
+/// under a new id; re-key the settings so its calibration is confirmed.
+fn recheck_devices(app: &AppHandle) {
+    let (inputs, outputs) = (keys(list_inputs()), keys(list_outputs()));
+    shared(app).lock().resolve_devices(&inputs, &outputs);
 }
 
 /// Replaces the engine in Off. Devices are closed and opened without the
@@ -383,14 +512,39 @@ fn restart_engine(
 }
 
 /// Emits `state-changed` and refreshes the tray when the engine status or
-/// the mode changes on its own (auto-bypass, device loss and recovery).
+/// the mode changes on its own (auto-bypass, device loss and recovery),
+/// retries a missing engine every [`RETRY_EVERY`], and re-checks the device
+/// keys when a lost device comes back.
 pub fn spawn_status_watcher(app: AppHandle) {
     let spawned = std::thread::Builder::new()
         .name("anc-status".into())
         .spawn(move || {
             let mut last = snapshot(&app);
+            let mut last_attempt = Instant::now();
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                std::thread::sleep(WATCH_EVERY);
+                let due = {
+                    let state = shared(&app);
+                    let inner = state.lock();
+                    retry_due(
+                        inner.engine.is_some(),
+                        inner.busy,
+                        inner.settings.input.is_some() && inner.settings.output.is_some(),
+                        last_attempt.elapsed(),
+                    )
+                };
+                if due {
+                    last_attempt = Instant::now();
+                    // A failure is retried on the next round; not logged
+                    // again to keep the log readable.
+                    let _ = try_start(&app);
+                }
+                let now = snapshot(&app);
+                if matches!(last.status, EngineStatus::DeviceLost { .. })
+                    && !matches!(now.status, EngineStatus::DeviceLost { .. })
+                {
+                    recheck_devices(&app);
+                }
                 let now = snapshot(&app);
                 if now != last {
                     last = now;
@@ -509,6 +663,9 @@ pub async fn get_meter(app: AppHandle) -> Result<Meter, String> {
     .await
 }
 
+/// Switches devices. If the engine cannot start on them, the previous
+/// devices are put back and restarted, nothing is saved, and the start
+/// error is returned.
 #[tauri::command]
 pub async fn set_devices(
     app: AppHandle,
@@ -517,18 +674,44 @@ pub async fn set_devices(
     input_channel: Option<usize>,
 ) -> Result<(), String> {
     run_blocking(move || {
-        let mut saved = Ok(());
+        let choice = DeviceChoice {
+            input: Some(input),
+            output: Some(output),
+            input_channel,
+        };
+        let mut previous = None;
         let result = restart_engine(&app, |inner| {
-            inner.pending_floor_db = None;
-            inner.settings.input = Some(input);
-            inner.settings.output = Some(output);
-            inner.settings.input_channel = input_channel;
-            inner.push_params();
-            saved = inner.save();
+            previous = Some(inner.swap_devices(choice));
             Ok(())
         });
+        let result = match (result, previous) {
+            (Ok(()), _) => shared(&app).lock().save(),
+            (Err(e), Some(previous)) => {
+                let had_devices = previous.input.is_some() && previous.output.is_some();
+                shared(&app).lock().swap_devices(previous);
+                if had_devices {
+                    if let Err(e) = restart_engine(&app, |_| Ok(())) {
+                        eprintln!("cannot restart the previous devices: {e}");
+                    }
+                }
+                Err(e)
+            }
+            (Err(e), None) => Err(e),
+        };
         notify(&app);
-        result.and(saved)
+        result
+    })
+    .await
+}
+
+/// Tries to start the engine on the saved devices now (the status watcher
+/// also retries on its own).
+#[tauri::command]
+pub async fn retry_engine(app: AppHandle) -> Result<(), String> {
+    run_blocking(move || {
+        let result = try_start(&app);
+        notify(&app);
+        result
     })
     .await
 }
@@ -616,7 +799,8 @@ pub async fn calibrate_speech(app: AppHandle, distance_cm: f32) -> Result<Calibr
                 noise_floor_db: floor,
             };
             let input = inner.settings.input.clone().ok_or("no_engine")?;
-            upsert_calibration(&mut inner.settings, input, cal);
+            let channel = inner.settings.input_channel;
+            upsert_calibration(&mut inner.settings, input, channel, cal);
             inner.pending_floor_db = None;
             inner.push_params();
             inner.save()?;
@@ -638,7 +822,8 @@ pub async fn accept_name_only_calibration(app: AppHandle) -> Result<(), String> 
             let mut inner = state.lock();
             match (inner.calibration_match(), inner.settings.input.clone()) {
                 (CalibrationMatch::NameOnly(cal), Some(input)) => {
-                    upsert_calibration(&mut inner.settings, input, cal);
+                    let channel = inner.settings.input_channel;
+                    upsert_calibration(&mut inner.settings, input, channel, cal);
                     inner.push_params();
                     inner.save()
                 }
@@ -729,7 +914,7 @@ mod tests {
             ..Settings::default()
         };
         // name-only match: not applied until accepted
-        upsert_calibration(&mut s, key("old-id", "Mic"), cal());
+        upsert_calibration(&mut s, key("old-id", "Mic"), None, cal());
         let mut app = inner(s);
         assert!(!app.calibrated());
         assert_eq!(app.params.snapshot().unwrap().calibration, None);
@@ -744,7 +929,7 @@ mod tests {
             last_active_mode: Mode::Off,
             ..Settings::default()
         };
-        upsert_calibration(&mut s, key("id", "Mic"), cal());
+        upsert_calibration(&mut s, key("id", "Mic"), None, cal());
         let mut app = inner(s);
         assert_eq!(app.params.snapshot().unwrap().calibration, Some(cal()));
         assert_eq!(app.set_mode_with(Mode::Normal, true), Ok(()));
@@ -768,7 +953,7 @@ mod tests {
             last_active_mode,
             ..Settings::default()
         };
-        upsert_calibration(&mut s, key("id", "Mic"), cal());
+        upsert_calibration(&mut s, key("id", "Mic"), None, cal());
         s
     }
 
@@ -820,5 +1005,89 @@ mod tests {
             Err("save_failed".into())
         );
         assert_eq!(app.params.mode(), Mode::Normal, "the mode still applies");
+    }
+
+    #[test]
+    fn saved_devices_resolve_by_id_then_unique_name() {
+        let inputs = [
+            key("mic-2", "USB Mic"),
+            key("t1", "Twin"),
+            key("t2", "Twin"),
+        ];
+        let outputs = [key("bh", "BlackHole 2ch")];
+        // Same ids: present, unchanged.
+        let mut s = Settings {
+            input: Some(key("mic-2", "USB Mic")),
+            output: Some(key("bh", "BlackHole 2ch")),
+            ..Settings::default()
+        };
+        let r = resolve_saved_devices(&mut s, &inputs, &outputs);
+        assert_eq!((r.present, r.rekeyed), (true, false));
+        // New id, unique name: re-keyed to the current device.
+        s.input = Some(key("mic-1", "USB Mic"));
+        let r = resolve_saved_devices(&mut s, &inputs, &outputs);
+        assert_eq!((r.present, r.rekeyed), (true, true));
+        assert_eq!(s.input, Some(key("mic-2", "USB Mic")));
+        // Two devices share the name: not present, key untouched.
+        s.input = Some(key("t0", "Twin"));
+        let r = resolve_saved_devices(&mut s, &inputs, &outputs);
+        assert_eq!((r.present, r.rekeyed), (false, false));
+        assert_eq!(s.input, Some(key("t0", "Twin")));
+        // Missing output, or nothing chosen.
+        s.input = Some(key("mic-2", "USB Mic"));
+        assert!(!resolve_saved_devices(&mut s, &inputs, &[]).present);
+        assert!(!resolve_saved_devices(&mut Settings::default(), &inputs, &outputs).present);
+    }
+
+    #[test]
+    fn rekeyed_input_asks_before_normal() {
+        let mut s = calibrated_settings(Mode::Normal);
+        s.output = Some(key("bh", "BlackHole 2ch"));
+        let mut app = inner(s);
+        app.params.set_mode(Mode::Normal);
+        assert!(app.calibrated());
+        // The mic came back on another port: same name, new id.
+        let present = app.resolve_devices(&[key("id-2", "Mic")], &[key("bh", "BlackHole 2ch")]);
+        assert!(present);
+        assert_eq!(app.settings.input, Some(key("id-2", "Mic")));
+        assert!(matches!(
+            app.calibration_match(),
+            CalibrationMatch::NameOnly(_)
+        ));
+        assert!(!app.calibrated());
+        assert_eq!(app.params.mode(), Mode::Off);
+        assert_eq!(app.params.snapshot().unwrap().calibration, None);
+    }
+
+    #[test]
+    fn retry_only_when_chosen_devices_have_no_engine() {
+        let late = RETRY_EVERY;
+        assert!(retry_due(false, false, true, late));
+        assert!(!retry_due(true, false, true, late), "engine running");
+        assert!(!retry_due(false, true, true, late), "busy");
+        assert!(!retry_due(false, false, false, late), "no devices chosen");
+        assert!(!retry_due(false, false, true, late / 2), "too soon");
+    }
+
+    #[test]
+    fn swap_devices_puts_back_the_previous_choice() {
+        let mut s = calibrated_settings(Mode::Off);
+        s.output = Some(key("bh", "BlackHole 2ch"));
+        s.input_channel = None;
+        let mut app = inner(s);
+        app.pending_floor_db = Some(-60.0);
+        let before = app.settings.clone();
+        let previous = app.swap_devices(DeviceChoice {
+            input: Some(key("other", "Other Mic")),
+            output: Some(key("bh", "BlackHole 2ch")),
+            input_channel: Some(1),
+        });
+        assert!(!app.calibrated());
+        assert_eq!(app.pending_floor_db, None);
+        app.swap_devices(previous);
+        assert_eq!(app.settings.input, before.input);
+        assert_eq!(app.settings.output, before.output);
+        assert_eq!(app.settings.input_channel, before.input_channel);
+        assert_eq!(app.params.snapshot().unwrap().calibration, Some(cal()));
     }
 }

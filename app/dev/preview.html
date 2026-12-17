@@ -12,7 +12,8 @@
     Dev preview only (not shipped). Same markup as ../ui/index.html with a mocked
     window.__TAURI__. Pick a screen with ?screen=
       setup | firstrun | main | calibrating | autobypass | devicelost | latency-warn
-      | uncalibrated | nameonly | hotkey-off | saveblocked | fresh
+      | uncalibrated | nameonly | hotkey-off | saveblocked | fresh | stopped
+    (stopped: add &retry=fail to keep the retry failing)
     Serve over http (fetch() is blocked on file://):  cd app && python3 -m http.server 8765
     then open http://localhost:8765/dev/preview.html?screen=main
     Dark colours follow the OS/browser prefers-color-scheme.

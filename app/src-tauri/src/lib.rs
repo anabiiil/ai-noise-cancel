@@ -76,6 +76,7 @@ pub fn run() {
             commands::calibrate_speech,
             commands::accept_name_only_calibration,
             commands::clear_auto_bypass,
+            commands::retry_engine,
             commands::set_hotkey,
             commands::set_start_at_login,
             commands::ack_first_run,

@@ -84,6 +84,12 @@
     case 'devicelost':
       state.status = { DeviceLost: { input: true, output: false } };
       break;
+    case 'stopped':
+      // Devices saved but the engine could not start (mic unplugged at launch).
+      state.mode = 'Off';
+      state.status = 'Stopped';
+      state.latency_ms = 0;
+      break;
     case 'latency-warn':
       state.latency_ms = params.get('ms') ? Number(params.get('ms')) : 27.6;
       break;
@@ -207,6 +213,15 @@
       return null;
     },
     clear_auto_bypass: async () => { state.status = 'Running'; emit(); return null; },
+    retry_engine: async () => {
+      await sleep(400);
+      // ?retry=fail keeps the devices missing.
+      if (params.get('retry') === 'fail') throw 'devices_missing';
+      state.status = 'Running';
+      state.latency_ms = 11.4;
+      emit();
+      return null;
+    },
     set_hotkey: async ({ accel }) => {
       if (accel === 'CommandOrControl+Alt+T') throw 'hotkey_unavailable';
       state.settings.hotkey = accel;
