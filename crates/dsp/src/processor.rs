@@ -4,12 +4,14 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ai_path::{AiPath, FADE};
+use crate::ai_path::AiPath;
 use crate::{
     estimate_distance_cm, open_threshold_db, BlockContext, Calibration, Detector, DistanceGate,
     Enhancer, EnhancerState, GateParams, NoiseSuppressor, Stage,
 };
 
+/// Mode crossfade length: 10 ms at 48 kHz.
+const FADE: usize = 480;
 const DEFAULT_NOISE_STRENGTH: f32 = 0.4;
 /// Detector sub-block (1 ms); the pipeline runs in pieces aligned to it.
 const SUB_BLOCK: usize = 48;
@@ -58,8 +60,7 @@ pub struct MeterSnapshot {
 /// replaces the denoiser's in front of the gate (see [`AiPath`] for the
 /// timing, fallback and auto-disable). The denoiser keeps running, so its
 /// noise profile stays learned and it can fill in at once; switching AI on
-/// or off while Normal runs crossfades between the two paths over
-/// [`FADE`].
+/// or off while Normal runs crossfades between the two paths (30 ms).
 pub struct Processor {
     denoise: NoiseSuppressor,
     gate: DistanceGate,
@@ -142,9 +143,13 @@ impl Processor {
         self.ai.as_ref().map(|a| a.state())
     }
 
-    /// The output follows the AI path only.
+    /// The output follows the AI path only: Normal has settled and AI is
+    /// fully faded in. False in Off.
     pub fn ai_active(&self) -> bool {
-        self.ai.as_ref().is_some_and(|a| a.settled_on())
+        self.target == Mode::Normal
+            && self.warmup == 0
+            && self.fade == FADE
+            && self.ai.as_ref().is_some_and(|a| a.settled_on())
     }
 
     /// Latched after repeated worker misses; AI stays off until cleared.
@@ -917,6 +922,9 @@ mod tests {
             state: EnhancerState,
             requested: bool,
             atten_db: f32,
+            /// Enhanced samples still to replace with this value (NaN, Inf
+            /// or a denormal), starting with the next one produced.
+            poison: (usize, f32),
         }
 
         /// Identity "model" with a fixed latency. Hops are only processed
@@ -935,6 +943,7 @@ mod tests {
                     state,
                     requested: false,
                     atten_db: 0.0,
+                    poison: (0, 0.0),
                 })))
             }
 
@@ -947,7 +956,11 @@ mod tests {
                     for _ in 0..HOP {
                         let x = s.raw.pop_front().unwrap();
                         s.line.push_back(x);
-                        let y = s.line.pop_front().unwrap();
+                        let mut y = s.line.pop_front().unwrap();
+                        if s.poison.0 > 0 {
+                            s.poison.0 -= 1;
+                            y = s.poison.1;
+                        }
                         s.enh.push_back(y);
                     }
                 }
@@ -1332,6 +1345,59 @@ mod tests {
             assert_no_dropout(&out[ms(200)..], "stalled");
             let (si, so) = (max_step(&input), max_step(&out));
             assert!(so <= 1.5 * si, "step {so} vs {si}");
+        }
+
+        #[test]
+        fn non_finite_enhancer_output_falls_back_and_counts_as_a_miss() {
+            for (bad, count) in [(f32::NAN, 1), (f32::INFINITY, 30), (f32::NEG_INFINITY, 200)] {
+                let (mut p, fake) = ai_processor(128);
+                p.set_ai(true);
+                p.set_mode(Mode::Normal);
+                let input = sine(ms(800));
+                let out = run_ai(&mut p, &fake, &input, 128, |_, f, at| {
+                    if at == ms(400) / 128 * 128 {
+                        f.0.lock().unwrap().poison = (count, bad);
+                    }
+                });
+                let what = format!("{bad} x{count}");
+                assert!(
+                    out.iter().all(|x| x.is_finite()),
+                    "{what}: non-finite output"
+                );
+                assert_eq!(p.ai_misses(), 1, "{what}");
+                assert!(p.ai_active(), "{what}");
+                // The fallback is the same audio on the same timeline.
+                let lat = p.latency_samples();
+                assert_delayed_copy(&out, &input, lat, ms(300)..ms(800) - lat, &what);
+            }
+            // Denormals are flushed to zero, not counted.
+            let (mut p, fake) = ai_processor(128);
+            p.set_ai(true);
+            p.set_mode(Mode::Normal);
+            let out = run_ai(&mut p, &fake, &vec![0.0; ms(400)], 128, |_, f, at| {
+                if at == ms(300) {
+                    f.0.lock().unwrap().poison = (100, f32::MIN_POSITIVE / 4.0);
+                }
+            });
+            assert!(out.iter().all(|x| *x == 0.0 || x.is_normal()));
+            assert_eq!(p.ai_misses(), 0);
+        }
+
+        #[test]
+        fn ai_is_not_reported_active_in_off() {
+            let (mut p, fake) = ai_processor(128);
+            p.set_ai(true);
+            p.set_mode(Mode::Normal);
+            run_ai(&mut p, &fake, &sine(ms(300)), 128, |_, _, _| {});
+            assert!(p.ai_active());
+            p.set_mode(Mode::Off);
+            run_ai(&mut p, &fake, &sine(ms(100)), 128, |_, _, _| {});
+            assert!(!p.ai_active());
+            p.set_mode(Mode::Normal);
+            run_ai(&mut p, &fake, &sine(ms(10)), 128, |_, _, _| {});
+            assert!(!p.ai_active(), "still warming up");
+            run_ai(&mut p, &fake, &sine(ms(300)), 128, |_, _, _| {});
+            assert!(p.ai_active());
         }
 
         #[test]

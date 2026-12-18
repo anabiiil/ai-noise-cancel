@@ -22,8 +22,10 @@
 
 use crate::{Enhancer, EnhancerState};
 
-/// AI on/off crossfade, same as the mode fade (10 ms).
-pub(crate) const FADE: usize = 480;
+/// AI on/off crossfade (30 ms). Longer than the 10 ms mode fade: the two
+/// paths are about 44 ms apart, and a longer fade masks the repeat or skip
+/// better. It adds no latency.
+pub(crate) const FADE: usize = 1_440;
 /// Fallback crossfade at both edges of a miss (1 ms).
 pub(crate) const MISS_FADE: usize = 48;
 /// Misses within [`MISS_WINDOW`] that turn AI off.
@@ -33,10 +35,14 @@ pub(crate) const MISS_WINDOW: u64 = 48_000;
 /// A single run of missing samples this long (100 ms) also turns AI off: a
 /// stalled worker is one long miss.
 pub(crate) const LONG_MISS: usize = 4_800;
-/// Largest callback length the margin is sized for (85 ms at 48 kHz).
-pub(crate) const MAX_BLOCK_HINT: usize = 4_096;
+/// Largest callback length the margin is sized for, in 48 kHz samples:
+/// the engine's largest piece (8192 device frames) at 44.1 kHz, plus a
+/// resampler chunk.
+pub(crate) const MAX_BLOCK_HINT: usize = 9_216;
 /// Samples per processing piece (the processor's 1 ms sub-block).
 const PIECE: usize = 48;
+/// Enhancer output below this is flushed to zero.
+const DENORMAL: f32 = 1e-30;
 
 pub(crate) struct AiPath {
     enhancer: Box<dyn Enhancer>,
@@ -210,6 +216,7 @@ impl AiPath {
 
     /// The output follows the AI path only.
     pub(crate) fn settled_on(&self) -> bool {
+        // (The processor adds that Normal itself has settled.)
         self.on && self.warmup == 0 && self.fade == FADE
     }
 
@@ -243,15 +250,34 @@ impl AiPath {
         };
         self.consumed += got as u64;
         let avail_end = self.consumed + self.enhancer.available() as u64;
+        // A non-finite sample from the enhancer is treated as missing (the
+        // fallback fills in and it counts as a miss); the weight ramps down
+        // ahead of it like ahead of a gap. Denormals are flushed.
+        let mut next_bad = [i64::MAX; PIECE];
+        let mut bad_at = i64::MAX;
+        for k in (first..first + got).rev() {
+            let x = self.ai_buf[k];
+            if !x.is_finite() {
+                bad_at = w0 + k as i64;
+            } else if x.abs() < DENORMAL {
+                self.ai_buf[k] = 0.0;
+            }
+            next_bad[k] = bad_at;
+        }
 
         let step = 1.0 / FADE as f32;
         let gstep = 1.0 / MISS_FADE as f32;
         for k in 0..n {
             let classic = block[k];
             let fallback = self.delay_tap(classic);
-            let has = k >= first && k < first + got;
             let w = w0 + k as i64;
-            let ahead = has && w + (MISS_FADE as i64) < avail_end as i64;
+            let has = k >= first && k < first + got && self.ai_buf[k].is_finite();
+            let limit = if has {
+                next_bad[k].min(avail_end as i64)
+            } else {
+                0
+            };
+            let ahead = has && w + (MISS_FADE as i64) < limit;
             if ahead {
                 self.gain = (self.gain + 1).min(MISS_FADE);
             } else if has {
