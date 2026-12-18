@@ -71,6 +71,9 @@ pub struct AppInner {
     /// [`BusyGuard`].
     pub busy: bool,
     pub hotkey_active: bool,
+    /// One AI worker for the app's life, shared by every engine, so a
+    /// device change does not reload the model.
+    pub ai_worker: Option<Arc<AiWorker>>,
 }
 
 /// Tauri managed state.
@@ -137,6 +140,7 @@ impl AppInner {
             pending_floor_db: None,
             busy: false,
             hotkey_active: false,
+            ai_worker: None,
         };
         inner.push_params();
         inner
@@ -365,7 +369,9 @@ impl AppInner {
 }
 
 /// What the UI and tray are told about AI cleanup, from the setting and the
-/// engine's view. An auto-disable only counts while the setting is on.
+/// running engine's view (`state` is `None` when it has no AI worker, which
+/// is a failure while the setting is on). An auto-disable only counts while
+/// the setting is on.
 pub fn ai_status(
     setting: bool,
     state: Option<EnhancerState>,
@@ -374,7 +380,7 @@ pub fn ai_status(
 ) -> AiStatus {
     AiStatus {
         ready: state == Some(EnhancerState::Ready),
-        failed: state == Some(EnhancerState::Failed),
+        failed: state == Some(EnhancerState::Failed) || (setting && state.is_none()),
         auto_disabled: setting && auto_disabled,
         active,
     }
@@ -557,7 +563,7 @@ fn restart_engine(
     app: &AppHandle,
     prepare: impl FnOnce(&mut AppInner) -> Result<(), String>,
 ) -> Result<(), String> {
-    let (old, cfg, params) = {
+    let (old, cfg, params, worker) = {
         let state = shared(app);
         let mut inner = state.lock();
         if inner.busy {
@@ -566,30 +572,38 @@ fn restart_engine(
         prepare(&mut inner)?;
         inner.busy = true;
         inner.params.set_mode(Mode::Off);
+        // One AI worker for the app's life; it loads the model only once
+        // the AI setting asks for it. Without one, AI cleanup is reported
+        // as failed and Normal runs on the classic path.
+        if inner.ai_worker.is_none() {
+            match AiWorker::spawn() {
+                Ok(w) => inner.ai_worker = Some(Arc::new(w)),
+                Err(e) => eprintln!("AI cleanup unavailable: {e:#}"),
+            }
+        }
         (
             inner.engine.take(),
             inner.engine_config(),
             inner.params.clone(),
+            inner.ai_worker.clone(),
         )
     };
     let _busy = BusyGuard(app);
+    // An AI auto-disable carries over to the new engine; only the user
+    // ends it.
+    let ai_latched = old.as_ref().is_some_and(|e| e.ai_auto_disabled());
     // Joins the old supervisor. `busy` excluded captures, so this is the
     // only reference.
     drop(old);
     let cfg = cfg.ok_or("no_devices")?;
-    // One AI worker per engine; it loads the model only once the AI
-    // setting asks for it. Without one, AI cleanup is simply unavailable.
-    let ai = match AiWorker::spawn() {
-        Ok(w) => Some(Arc::new(w) as Arc<dyn EnhancerSource>),
-        Err(e) => {
-            eprintln!("AI cleanup unavailable: {e:#}");
-            None
-        }
-    };
+    let ai = worker.map(|w| w as Arc<dyn EnhancerSource>);
     let engine = Engine::start_with_ai(cfg, params, ai).map_err(|e| {
         eprintln!("cannot start the audio engine: {e:#}");
         "engine_start_failed".to_string()
     })?;
+    if ai_latched {
+        engine.latch_ai_auto_disable();
+    }
     shared(app).lock().engine = Some(Arc::new(engine));
     Ok(())
 }
@@ -642,13 +656,15 @@ pub fn spawn_status_watcher(app: AppHandle) {
 
 /// Stops the engine cleanly before the process exits.
 pub fn shutdown(app: &AppHandle) {
-    let engine = {
+    let (engine, worker) = {
         let state = shared(app);
         let mut inner = state.lock();
         inner.params.set_mode(Mode::Off);
-        inner.engine.take()
+        (inner.engine.take(), inner.ai_worker.take())
     };
+    // Engine first: it releases the devices and its queue to the worker.
     drop(engine);
+    drop(worker);
 }
 
 async fn run_blocking<T: Send + 'static>(
@@ -980,6 +996,11 @@ pub async fn set_start_at_login(app: AppHandle, on: bool) -> Result<(), String> 
 }
 
 #[tauri::command]
+pub async fn set_keep_running_in_background(app: AppHandle, on: bool) -> Result<(), String> {
+    run_blocking(move || update_settings(&app, |s| s.keep_running_in_background = on)).await
+}
+
+#[tauri::command]
 pub async fn ack_first_run(app: AppHandle) -> Result<(), String> {
     run_blocking(move || update_settings(&app, |s| s.first_run_done = true)).await
 }
@@ -1212,7 +1233,10 @@ mod tests {
         assert!(s.failed && !s.ready);
         let s = ai_status(true, Some(Loading), false, false);
         assert!(!s.ready && !s.failed);
-        assert_eq!(ai_status(true, None, false, false), AiStatus::default());
+        // An engine without an AI worker: failed, not loading forever.
+        let s = ai_status(true, None, false, false);
+        assert!(s.failed && !s.ready);
+        assert_eq!(ai_status(false, None, false, false), AiStatus::default());
     }
 
     #[test]

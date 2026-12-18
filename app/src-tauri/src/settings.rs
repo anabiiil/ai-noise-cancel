@@ -36,6 +36,9 @@ pub struct Settings {
     /// AI cleanup (DeepFilterNet) in Normal. Off in files without it; the
     /// file version is unchanged because `#[serde(default)]` fills it in.
     pub ai_cleanup: bool,
+    /// Closing the window hides it to the tray instead of quitting. Off by
+    /// default: the app is meant to run only while it is open.
+    pub keep_running_in_background: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +77,7 @@ impl Default for Settings {
             first_run_done: false,
             calibrations: Vec::new(),
             ai_cleanup: false,
+            keep_running_in_background: false,
         }
     }
 }
@@ -309,6 +313,7 @@ mod tests {
         assert!(!s.first_run_done);
         assert!(s.calibrations.is_empty());
         assert!(!s.ai_cleanup);
+        assert!(!s.keep_running_in_background);
     }
 
     #[test]
@@ -383,12 +388,14 @@ mod tests {
             start_at_login: true,
             first_run_done: true,
             ai_cleanup: true,
+            keep_running_in_background: true,
             ..Settings::default()
         };
         upsert_calibration(&mut s, key("a", "Mic"), None, cal(-30.0));
         save(&s, &path).unwrap();
         let back = load(&path).settings;
         assert!(back.ai_cleanup);
+        assert!(back.keep_running_in_background);
         assert_eq!(
             serde_json::to_value(&back).unwrap(),
             serde_json::to_value(&s).unwrap()
@@ -450,6 +457,8 @@ mod tests {
             !s.ai_cleanup,
             "files from before AI cleanup load with it off"
         );
+        assert!(!s.keep_running_in_background, "older files quit on close");
+        assert!(!s.start_at_login, "a file without it never starts at login");
         assert!(path.exists(), "a loadable file must not be renamed");
     }
 

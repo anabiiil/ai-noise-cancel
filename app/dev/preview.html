@@ -13,7 +13,8 @@
     window.__TAURI__. Pick a screen with ?screen=
       setup | firstrun | main | calibrating | autobypass | devicelost | latency-warn
       | uncalibrated | nameonly | hotkey-off | saveblocked | fresh | stopped
-      | ai | ai-loading | ai-auto-off | ai-failed | ai-latency-warn
+      | ai | ai-loading | ai-auto-off | ai-failed | ai-latency-warn | ai-warming
+    (firstrun: add &background=1 for the keep-running copy)
     (ai-loading: add &loading=hold to keep the model loading)
     (stopped: add &retry=fail to keep the retry failing)
     Serve over http (fetch() is blocked on file://):  cd app && python3 -m http.server 8765

@@ -39,6 +39,7 @@
       first_run_done: true,
       calibrations: [{ device: inputs[0].key, cal }],
       ai_cleanup: false,
+      keep_running_in_background: false,
     },
     inputs,
     outputs,
@@ -85,6 +86,8 @@
       break;
     case 'firstrun':
       state.settings.first_run_done = false;
+      // ?background=1 shows the copy for "keep running in the background".
+      state.settings.keep_running_in_background = params.get('background') === '1';
       break;
     case 'calibrating':
       state.mode = 'Off';
@@ -136,6 +139,12 @@
     case 'ai-failed':
       state.settings.ai_cleanup = true;
       state.ai_failed = true;
+      break;
+    case 'ai-warming':
+      // Just switched on: the engine reports the AI latency before AI is active.
+      state.settings.ai_cleanup = true;
+      state.ai_ready = true;
+      state.latency_ms = 57.3;
       break;
     case 'ai-latency-warn':
       aiOn();
@@ -287,6 +296,10 @@
       return null;
     },
     set_start_at_login: async ({ on }) => { state.settings.start_at_login = on; return null; },
+    set_keep_running_in_background: async ({ on }) => {
+      state.settings.keep_running_in_background = on;
+      return null;
+    },
     ack_first_run: async () => { state.settings.first_run_done = true; emit(); return null; },
   };
 

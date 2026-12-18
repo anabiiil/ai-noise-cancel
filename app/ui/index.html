@@ -85,7 +85,7 @@
       </div>
       <div class="card">
         <h3 data-t="firstRun.trayTitle"></h3>
-        <p data-t="firstRun.trayBody"></p>
+        <p id="firstrun-tray"></p>
       </div>
       <div class="actions">
         <button id="btn-ack" type="button" class="btn primary" data-t="firstRun.ok"></button>
@@ -244,6 +244,12 @@
             <span class="switch-track" aria-hidden="true"></span>
             <span data-t="general.startAtLogin"></span>
           </label>
+          <label class="switch">
+            <input id="chk-background" type="checkbox" aria-describedby="help-background">
+            <span class="switch-track" aria-hidden="true"></span>
+            <span data-t="general.keepRunning"></span>
+          </label>
+          <p id="help-background" class="hint" data-t="general.keepRunningHelp"></p>
         </section>
       </div>
     </main>

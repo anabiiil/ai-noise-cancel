@@ -16,8 +16,11 @@
   // App-added latency targets; AI cleanup adds the model and its queue.
   const LATENCY_WARN_MS = 20;
   const LATENCY_HIGH_MS = 30;
+  // With AI the measured app-added delay is about 57 ms on 2.7 ms callbacks
+  // and 67-68 ms on 10 ms callbacks (the engine reports up to about 75 ms
+  // there), so only a higher figure is shown in red.
   const LATENCY_WARN_AI_MS = 60;
-  const LATENCY_HIGH_AI_MS = 70;
+  const LATENCY_HIGH_AI_MS = 80;
 
   /** Wraps `s` so digits and signs keep their order inside Arabic text. */
   const ltr = (s) => '⁦' + s + '⁩';
@@ -244,6 +247,10 @@
 
   function renderFirstRun() {
     setText($('firstrun-hotkey'), hotkeyDisplay(S.settings.hotkey));
+    setText(
+      $('firstrun-tray'),
+      S.settings.keep_running_in_background ? STR.firstRun.trayBodyBackground : STR.firstRun.trayBodyQuit,
+    );
   }
 
   // ------------------------------------------------------------ main screen
@@ -385,6 +392,8 @@
     renderHotkey();
     const login = $('chk-login');
     if (force || document.activeElement !== login) login.checked = !!st.start_at_login;
+    const bg = $('chk-background');
+    if (force || document.activeElement !== bg) bg.checked = !!st.keep_running_in_background;
 
     renderLatency();
   }
@@ -472,8 +481,13 @@
       return;
     }
     setText(el, fmt(STR.meter.latency, { n: ms1(ms) }));
-    const warnAt = S.ai_active ? LATENCY_WARN_AI_MS : LATENCY_WARN_MS;
-    const highAt = S.ai_active ? LATENCY_HIGH_AI_MS : LATENCY_HIGH_MS;
+    // AI thresholds as soon as AI is the target (also while it warms up,
+    // when the engine already reports the latency it settles at).
+    const aiTarget =
+      S.ai_active ||
+      (S.mode === 'Normal' && S.settings.ai_cleanup && S.ai_ready && !S.ai_auto_disabled);
+    const warnAt = aiTarget ? LATENCY_WARN_AI_MS : LATENCY_WARN_MS;
+    const highAt = aiTarget ? LATENCY_HIGH_AI_MS : LATENCY_HIGH_MS;
     const high = ms > highAt;
     const mid = ms > warnAt;
     el.className = 'latency' + (high ? ' high' : mid ? ' warn' : '');
@@ -996,6 +1010,12 @@
     $('btn-hotkey').addEventListener('keyup', onHotkeyKey);
     $('btn-hotkey').addEventListener('blur', () => {
       if (hotkeyCapturing) stopHotkeyCapture();
+    });
+
+    $('chk-background').addEventListener('change', async () => {
+      const on = $('chk-background').checked;
+      await run(() => invoke('set_keep_running_in_background', { on }));
+      if (S) renderMain(true);
     });
 
     $('chk-login').addEventListener('change', async () => {
