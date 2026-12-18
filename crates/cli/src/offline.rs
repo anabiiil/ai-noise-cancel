@@ -2,8 +2,10 @@
 
 use std::path::Path;
 
+use anc_ai::InlineEnhancer;
 use anc_dsp::{
-    measure_noise_floor_db, measure_speech_level_db, Calibration, Mode, Processor, SAMPLE_RATE,
+    atten_lim_db, measure_noise_floor_db, measure_speech_level_db, Calibration, Mode, Processor,
+    SAMPLE_RATE,
 };
 use anyhow::{bail, Context, Result};
 use rubato::audioadapter_buffers::owned::InterleavedOwned;
@@ -12,9 +14,8 @@ use rubato::{Fft, FixedSync, Resampler};
 /// Callback size used for processing; the output does not depend on it.
 const BLOCK: usize = 512;
 /// Zeros fed after the input so the pipeline's tail is not cut: its settled
-/// latency (480 samples; `Processor::latency_samples` reports 0 until the
-/// mode has settled) plus 480 of margin.
-const FLUSH: usize = 480 + 480;
+/// latency (`Processor::normal_latency_samples`) plus this margin.
+const FLUSH_MARGIN: usize = 480;
 const RESAMPLE_CHUNK: usize = 1024;
 
 pub struct OfflineOpts {
@@ -23,6 +24,9 @@ pub struct OfflineOpts {
     pub noise_strength: f32,
     /// Closed-gate attenuation in dB; `None` is a full mute.
     pub range_db: Option<f32>,
+    /// Use the AI enhancer (DeepFilterNet) instead of the spectral
+    /// denoiser.
+    pub ai: bool,
 }
 
 /// Reads any WAV (int or float, any rate and channel count) as mono 48 kHz.
@@ -76,19 +80,27 @@ fn resample_to_48k(mono: Vec<f32>, rate: u32) -> Result<Vec<f32>> {
 }
 
 /// Runs the Normal-mode pipeline over `input`; output is `input` plus the
-/// pipeline latency long.
+/// pipeline latency long (and, like the live pipeline, delayed by it).
 pub fn process_samples(input: &[f32], opts: &OfflineOpts) -> Result<Vec<f32>> {
     let mut p = Processor::new(BLOCK);
     p.set_calibration(Some(opts.cal), opts.max_distance_cm);
     p.set_gate_range(opts.range_db);
+    if opts.ai {
+        // The model runs inside `push` here, so it never falls behind.
+        let enhancer = InlineEnhancer::new(atten_lim_db(opts.noise_strength))?;
+        p.set_enhancer(Some(Box::new(enhancer)));
+        p.set_block_hint(BLOCK);
+        p.set_ai(true);
+    }
     p.set_noise_strength(opts.noise_strength);
     p.set_mode(Mode::Normal);
     if p.mode() != Mode::Normal {
         bail!("Normal mode refused the calibration");
     }
-    let mut out = Vec::with_capacity(input.len() + FLUSH);
+    let flush = p.normal_latency_samples() + FLUSH_MARGIN;
+    let mut out = Vec::with_capacity(input.len() + flush);
     out.extend_from_slice(input);
-    out.resize(input.len() + FLUSH, 0.0);
+    out.resize(input.len() + flush, 0.0);
     for block in out.chunks_mut(BLOCK) {
         p.process(block);
     }

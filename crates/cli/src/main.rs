@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anc_ai::AiWorker;
 use anc_cli::{calibrate_wav, process_wav, OfflineOpts};
+use anc_dsp::EnhancerSource;
 use anc_dsp::{Calibration, Mode};
 use anc_engine::{
     list_inputs, list_outputs, DeviceInfo, DeviceKey, Engine, EngineConfig, SharedParams,
@@ -38,6 +40,9 @@ enum Command {
         /// Closed-gate attenuation in dB (e.g. -30); omit for a full mute.
         #[arg(long, allow_negative_numbers = true)]
         range_db: Option<f32>,
+        /// AI cleanup: DeepFilterNet instead of the spectral denoiser.
+        #[arg(long)]
+        ai: bool,
     },
     /// Measure a calibration from a silence and a speech recording; prints JSON.
     Calibrate {
@@ -78,6 +83,9 @@ enum Command {
         /// Run in bypass (Off) instead of Normal.
         #[arg(long)]
         bypass: bool,
+        /// AI cleanup: DeepFilterNet instead of the spectral denoiser.
+        #[arg(long)]
+        ai: bool,
     },
 }
 
@@ -133,6 +141,7 @@ struct RunOpts {
     strength: f32,
     range_db: Option<f32>,
     bypass: bool,
+    ai: bool,
 }
 
 fn run(o: RunOpts) -> anyhow::Result<()> {
@@ -148,13 +157,20 @@ fn run(o: RunOpts) -> anyhow::Result<()> {
     let params = Arc::new(SharedParams::new());
     params.set_all(o.max_cm, o.strength, o.range_db, Some(cal));
     params.set_mode(if o.bypass { Mode::Off } else { Mode::Normal });
-    let engine = Engine::start(
+    params.set_ai_cleanup(o.ai);
+    let worker = if o.ai {
+        Some(Arc::new(AiWorker::spawn()?))
+    } else {
+        None
+    };
+    let engine = Engine::start_with_ai(
         EngineConfig {
             input,
             output,
             input_channel: o.channel,
         },
         params,
+        worker.clone().map(|w| w as Arc<dyn EnhancerSource>),
     )?;
 
     let start = Instant::now();
@@ -168,13 +184,27 @@ fn run(o: RunOpts) -> anyhow::Result<()> {
         lat_max = lat_max.max(lat);
         let (under, over) = engine.xruns();
         let info = engine.stream_info();
+        let ai = match (&worker, engine.ai_state()) {
+            (Some(w), Some(state)) => {
+                let s = w.stats();
+                format!(
+                    "  ai {state:?} active {} misses {} off {} hop {:.2}/{:.2} ms",
+                    engine.ai_active(),
+                    engine.ai_misses(),
+                    engine.ai_auto_disabled(),
+                    s.avg_ms,
+                    s.max_ms
+                )
+            }
+            _ => String::new(),
+        };
         let dist = m
             .distance_cm
             .map(|d| format!("{d:5.0} cm"))
             .unwrap_or_else(|| "    - cm".into());
         println!(
             "{:5.1}s  level {:6.1} dB  thr {:6.1} dB  gate {}  dist {dist}  latency_ms {lat:5.1}  \
-             xruns under {under} over {over}  {:?}  in {} Hz/{}  out {} Hz/{}  target {}",
+             xruns under {under} over {over}  {:?}  in {} Hz/{}  out {} Hz/{}  target {}{ai}",
             start.elapsed().as_secs_f32(),
             m.level_db,
             m.threshold_db,
@@ -203,6 +233,7 @@ fn main() -> anyhow::Result<()> {
             max_cm,
             strength,
             range_db,
+            ai,
         } => {
             let opts = OfflineOpts {
                 cal: Calibration {
@@ -214,6 +245,7 @@ fn main() -> anyhow::Result<()> {
                 max_distance_cm: max_cm,
                 noise_strength: strength,
                 range_db,
+                ai,
             };
             process_wav(&input, &output, &opts)
         }
@@ -241,6 +273,7 @@ fn main() -> anyhow::Result<()> {
             strength,
             range_db,
             bypass,
+            ai,
         } => run(RunOpts {
             input,
             output,
@@ -251,6 +284,7 @@ fn main() -> anyhow::Result<()> {
             strength,
             range_db,
             bypass,
+            ai,
         }),
     }
 }

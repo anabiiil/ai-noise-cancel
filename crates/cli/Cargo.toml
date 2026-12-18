@@ -12,6 +12,7 @@ name = "anc"
 path = "src/main.rs"
 
 [dependencies]
+anc-ai = { path = "../ai" }
 anc-dsp = { path = "../dsp" }
 anc-engine = { version = "0.1.0", path = "../engine" }
 anyhow = "1"

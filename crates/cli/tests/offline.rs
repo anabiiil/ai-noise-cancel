@@ -89,6 +89,7 @@ fn process_wav_mutes_far_and_keeps_near() {
         max_distance_cm: 30.0,
         noise_strength: 0.4,
         range_db: None,
+        ai: false,
     };
     process_wav(&inp, &out, &opts).unwrap();
 
@@ -141,4 +142,32 @@ fn calibrate_wav_returns_levels_and_rejects_silence_as_speech() {
     write_wav(&bad, 48_000, 1, &white(3 * 48_000, -60.0, 6));
     let err = calibrate_wav(&sil, &bad, 15.0).unwrap_err();
     assert!(format!("{err:#}").contains("not enough speech"), "{err:#}");
+}
+
+#[test]
+fn ai_process_removes_steady_noise_and_keeps_the_tail() {
+    // 3 s of white noise at -40 dBFS with loud bursts on top; with the gate
+    // open (low calibration) the AI path alone has to remove the noise.
+    let mut input = white(3 * 48_000, -40.0, 7);
+    let opts = |ai| OfflineOpts {
+        cal: Calibration {
+            level_db: -80.0,
+            distance_cm: 15.0,
+            noise_floor_db: -100.0,
+        },
+        max_distance_cm: 30.0,
+        noise_strength: 1.0,
+        range_db: None,
+        ai,
+    };
+    for v in &mut input[48_000..48_000 + 4_800] {
+        *v *= 30.0;
+    }
+    let classic = anc_cli::process_samples(&input, &opts(false)).unwrap();
+    let ai = anc_cli::process_samples(&input, &opts(true)).unwrap();
+    // The output carries the whole input plus the (longer) AI latency.
+    assert!(ai.len() > classic.len());
+    let tail = |y: &[f32]| lin_to_db(rms(&y[2 * 48_000..3 * 48_000]));
+    let (c, a) = (tail(&classic), tail(&ai));
+    assert!(a < c - 15.0, "AI {a:.1} dB vs classic {c:.1} dB");
 }
