@@ -1941,6 +1941,121 @@ mod tests {
         drop(rig);
     }
 
+    /// Drives both callbacks with noise (gate open, noise strength 0, so the
+    /// AI path passes half the noise) and returns the delay found by
+    /// cross-correlating the output with the input, the latency the engine
+    /// reports (averaged over the last seconds) and the processor's latency.
+    /// With AI the loop is paced at real time so the worker runs as live.
+    fn measure_end_to_end(rate: u32, block: usize, ai: bool) -> (f32, f32, usize) {
+        let worker = anc_ai::AiWorker::spawn().unwrap();
+        let (mut rig, ring) = input_rig_with(1, rate, Some(worker.connect()));
+        let mut out = OutputPath::new(1, rate, ring, rig.shared.clone()).unwrap();
+        let low = Calibration {
+            level_db: -60.0,
+            distance_cm: 15.0,
+            noise_floor_db: -100.0,
+        };
+        rig.params.set_all(30.0, 0.0, None, Some(low));
+        rig.params.set_ai_cleanup(ai);
+        rig.params.set_mode(Mode::Normal);
+        let total = 3 * rate as usize;
+        let mut seed = 0x1234_5678_u64;
+        let input: Vec<f32> = (0..total)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                ((seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * 0.3
+            })
+            .collect();
+        let mut output = Vec::with_capacity(total);
+        let mut data = vec![0.0; block];
+        // The first callback asks for the model; wait until it is loaded.
+        rig.input.process(&vec![0.0; block]);
+        out.render(&mut data);
+        let t0 = Instant::now();
+        while ai && worker.state() != EnhancerState::Ready {
+            assert!(t0.elapsed() < Duration::from_secs(30), "model never loaded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pace = Duration::from_secs_f64(block as f64 / rate as f64);
+        let mut next = Instant::now();
+        let mut reported = Vec::new();
+        for (i, chunk) in input.chunks_exact(block).enumerate() {
+            rig.input.process(chunk);
+            out.render(&mut data);
+            output.extend_from_slice(&data);
+            if i * block > rate as usize {
+                let s = &rig.shared;
+                let samples = s.ring_fill.load(R)
+                    + s.out_pending.load(R)
+                    + s.in_pending.load(R)
+                    + s.proc_latency.load(R);
+                reported.push(samples as f32 * 1000.0 / SR as f32);
+            }
+            if ai {
+                next += pace;
+                if let Some(d) = next.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(d);
+                }
+            }
+        }
+        assert_eq!(rig.input.processor.ai_active(), ai, "{rate}/{block}");
+        assert_eq!(rig.input.processor.ai_misses(), 0, "{rate}/{block}");
+        // 0.3 s of the settled stretch is plenty for a sharp peak.
+        let (from, to) = (
+            2 * rate as usize,
+            2 * rate as usize + rate as usize * 3 / 10,
+        );
+        let lag = (0..rate as usize / 10)
+            .max_by(|&a, &b| {
+                let c = |d: usize| -> f64 {
+                    (from..to)
+                        .map(|i| f64::from(input[i]) * f64::from(output[i + d]))
+                        .sum()
+                };
+                c(a).total_cmp(&c(b))
+            })
+            .unwrap();
+        let measured = lag as f32 * 1000.0 / rate as f32;
+        let avg = reported.iter().sum::<f32>() / reported.len() as f32;
+        eprintln!(
+            "AI {ai}, {rate} Hz / {block}-frame callbacks: measured {measured:.2} ms, \
+             reported {avg:.2} ms, processor {} samples",
+            rig.input.processor.latency_samples()
+        );
+        (measured, avg, rig.input.processor.latency_samples())
+    }
+
+    /// The real model end to end through both callbacks: what AI adds to
+    /// the measured delay is exactly the processor latency it reports, the
+    /// engine's estimate is off by the same amount with and without AI (its
+    /// ring-fill average, not the AI stage), and with ~2.7 ms callbacks the
+    /// app-added delay stays under the 60 ms target.
+    #[test]
+    fn ai_end_to_end_delay_matches_the_reported_latency() {
+        for (rate, block) in [(48_000u32, 128usize), (44_100, 441)] {
+            let (m_ai, r_ai, p_ai) = measure_end_to_end(rate, block, true);
+            let (m_cl, r_cl, p_cl) = measure_end_to_end(rate, block, false);
+            let added_ms = (p_ai - p_cl) as f32 * 1000.0 / SR as f32;
+            assert!(
+                ((m_ai - m_cl) - added_ms).abs() < 0.5,
+                "{rate}/{block}: AI added {:.2} ms, reported {added_ms:.2} ms",
+                m_ai - m_cl
+            );
+            assert!(
+                ((r_ai - m_ai) - (r_cl - m_cl)).abs() < 0.5,
+                "{rate}/{block}: estimate error {:.2} ms with AI, {:.2} ms without",
+                r_ai - m_ai,
+                r_cl - m_cl
+            );
+            assert!(m_ai <= r_ai + 0.5, "{rate}/{block}: under-reported");
+            if block == 128 {
+                assert!(m_ai < 60.0, "{rate}/{block}: {m_ai:.2} ms");
+            }
+        }
+    }
+
     /// Needs real devices and mic permission; run with `--ignored` and
     /// `ANC_TEST_INPUT` / `ANC_TEST_OUTPUT` set to device names (never route
     /// a built-in mic to built-in speakers).
