@@ -1,6 +1,8 @@
+mod ai_path;
 pub mod calibration;
 pub mod denoise;
 pub mod detector;
+pub mod enhancer;
 pub mod gate;
 pub mod level;
 pub mod processor;
@@ -11,9 +13,10 @@ pub use calibration::{
 };
 pub use denoise::NoiseSuppressor;
 pub use detector::Detector;
+pub use enhancer::{Enhancer, EnhancerSource, EnhancerState};
 pub use gate::{DistanceGate, GateParams};
 pub use level::{db_to_lin, lin_to_db, rms};
-pub use processor::{MeterSnapshot, Mode, Processor};
+pub use processor::{atten_lim_db, MeterSnapshot, Mode, Processor};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 
