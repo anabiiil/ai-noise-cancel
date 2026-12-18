@@ -17,6 +17,9 @@
     (firstrun: add &background=1 for the keep-running copy)
     (ai-loading: add &loading=hold to keep the model loading)
     (stopped: add &retry=fail to keep the retry failing)
+    Language: add &lang=en (or ar) to start in it; the top-bar button switches
+    and the choice is kept in localStorage (key anc.mock.language) across
+    the reload. &langsave=fail makes set_language report save_failed.
     Serve over http (fetch() is blocked on file://):  cd app && python3 -m http.server 8765
     then open http://localhost:8765/dev/preview.html?screen=main
     Dark colours follow the OS/browser prefers-color-scheme.

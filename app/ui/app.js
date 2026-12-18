@@ -22,7 +22,53 @@
   const LATENCY_WARN_AI_MS = 60;
   const LATENCY_HIGH_AI_MS = 80;
 
-  /** Wraps `s` so digits and signs keep their order inside Arabic text. */
+  // ------------------------------------------------------------- language
+  // The saved language (settings.language from get_state) is the truth; the
+  // localStorage copy only paints the right language before get_state
+  // answers. Switching saves through set_language, then reloads the webview:
+  // the audio engine lives in Rust and keeps running untouched.
+  const LANG_CACHE_KEY = 'anc.language';
+  // A notice to show after the reload that follows a language switch.
+  const PENDING_NOTICE_KEY = 'anc.pendingNotice';
+  /** Same rule as the backend: anything but "en" means Arabic. */
+  const normLang = (v) => (v === 'en' ? 'en' : 'ar');
+  const otherLang = (l) => (l === 'ar' ? 'en' : 'ar');
+  let lang = 'ar';
+  let STR = STRINGS.ar;
+
+  function storage(kind) {
+    try {
+      return window[kind] || null;
+    } catch (_) {
+      return null; // storage blocked
+    }
+  }
+
+  function cachedLanguage() {
+    const st = storage('localStorage');
+    try {
+      return normLang(st && st.getItem(LANG_CACHE_KEY));
+    } catch (_) {
+      return 'ar';
+    }
+  }
+
+  /** Switches the strings and the page direction, and caches the choice. */
+  function useLanguage(l) {
+    lang = normLang(l);
+    STR = STRINGS[lang];
+    const root = document.documentElement;
+    root.lang = lang;
+    root.dir = lang === 'ar' ? 'rtl' : 'ltr';
+    const st = storage('localStorage');
+    try {
+      if (st) st.setItem(LANG_CACHE_KEY, lang);
+    } catch (_) {
+      /* the cache is optional */
+    }
+  }
+
+  /** Wraps `s` so digits and signs keep their order inside either text direction. */
   const ltr = (s) => '⁦' + s + '⁩';
 
   /** Western-digit number, with a real minus sign. */
@@ -57,9 +103,11 @@
     if (el.textContent !== text) el.textContent = text;
   }
 
+  const errCode = (e) => (typeof e === 'string' ? e : e && e.message ? e.message : '');
+
   function errMsg(e) {
-    const code = typeof e === 'string' ? e : e && e.message ? e.message : '';
-    return STR.errors[code] || STR.errors.unknown;
+    const code = errCode(e);
+    return (Object.hasOwn(STR.errors, code) && STR.errors[code]) || STR.errors.unknown;
   }
 
   // ------------------------------------------------------------------ state
@@ -82,6 +130,7 @@
   let noticeTimer = null;
   let countdownTimer = null;
   let recheckNote = false;
+  let rendered = false; // render() has run; strings are on screen
 
   const exactCal = () => (S && S.calibration && S.calibration.kind === 'exact' ? S.calibration.calibration : null);
   const statusKind = () => {
@@ -108,6 +157,15 @@
       el.setAttribute('aria-label', t(el.getAttribute('data-t-aria')));
     });
     document.title = STR.appTitle;
+
+    // Names the other language in its own script and direction.
+    const langBtn = $('btn-lang');
+    const target = otherLang(lang);
+    langBtn.textContent = STR.lang.switchTo;
+    langBtn.lang = target;
+    langBtn.dir = target === 'ar' ? 'rtl' : 'ltr';
+    langBtn.setAttribute('aria-label', STR.lang.switchToAria);
+    langBtn.title = STR.lang.switchToAria;
 
     const steps = $('setup-steps');
     steps.textContent = '';
@@ -175,6 +233,19 @@
       return;
     }
     if (seq !== refreshSeq) return; // a newer refresh superseded this one
+    const want = normLang(next.settings && next.settings.language);
+    if (want !== lang) {
+      if (!rendered) {
+        // First answer: nothing language-dependent is drawn yet, switch in place.
+        useLanguage(want);
+        applyStrings();
+      } else if (!locked() && !hotkeyCapturing) {
+        // Changed elsewhere while shown: reload, like the switch button.
+        useLanguage(want);
+        location.reload();
+        return;
+      }
+    }
     S = next;
     normalAvailable = computeNormalAvailable();
     render();
@@ -195,12 +266,14 @@
 
   function render() {
     if (!S) return;
+    rendered = true;
     const screen = currentScreen();
     $('screen-setup').hidden = screen !== 'setup';
     $('screen-firstrun').hidden = screen !== 'firstrun';
     $('screen-main').hidden = screen !== 'main';
 
     renderChip();
+    renderLangButton();
     renderBanners();
     if (screen === 'setup') renderSetup();
     if (screen === 'firstrun') renderFirstRun();
@@ -229,6 +302,11 @@
     }
     chip.className = 'chip' + (cls ? ' ' + cls : '');
     setText(chip, label);
+  }
+
+  /** A reload would drop a capture, device switch or hotkey capture in progress. */
+  function renderLangButton() {
+    $('btn-lang').disabled = locked() || hotkeyCapturing;
   }
 
   function renderBanners() {
@@ -330,6 +408,8 @@
 
   function renderMain(force = false) {
     const st = S.settings;
+
+    renderLangButton();
 
     // mode
     const lock = locked();
@@ -498,8 +578,11 @@
   }
 
   // ----------------------------------------------------------------- hotkey
-  const K = IS_MAC ? STR.keys.mac : STR.keys.pc;
-  const MOD_GLYPH = { CommandOrControl: K.cmdOrCtrl, Control: K.ctrl, Alt: K.alt, Shift: K.shift, Super: K.super };
+  function modGlyph(m) {
+    const K = IS_MAC ? STR.keys.mac : STR.keys.pc;
+    const glyphs = { CommandOrControl: K.cmdOrCtrl, Control: K.ctrl, Alt: K.alt, Shift: K.shift, Super: K.super };
+    return glyphs[m] || m;
+  }
   const MOD_ORDER = IS_MAC
     ? ['Control', 'Alt', 'Shift', 'CommandOrControl', 'Super']
     : ['CommandOrControl', 'Control', 'Super', 'Alt', 'Shift'];
@@ -509,7 +592,7 @@
     const parts = accel.split('+');
     const key = parts.pop();
     const mods = MOD_ORDER.filter((m) => parts.includes(m));
-    const glyphs = mods.map((m) => MOD_GLYPH[m] || m);
+    const glyphs = mods.map(modGlyph);
     const shownKey = key.length === 1 ? key.toUpperCase() : key;
     return IS_MAC ? glyphs.join('') + shownKey : glyphs.concat(shownKey).join('+');
   }
@@ -546,6 +629,7 @@
   function stopHotkeyCapture() {
     hotkeyCapturing = false;
     $('btn-hotkey').textContent = STR.general.hotkeyChange;
+    renderLangButton();
     if (S) renderHotkey();
   }
 
@@ -557,6 +641,7 @@
     setText(display, STR.general.hotkeyListening);
     setText($('hotkey-message'), '');
     $('btn-hotkey').textContent = STR.general.hotkeyCancel;
+    renderLangButton();
     $('btn-hotkey').focus();
   }
 
@@ -793,6 +878,46 @@
     if (!ok && S) renderMain(true);
   }
 
+  /** Saves the other language, then reloads the webview in it. */
+  async function switchLanguage() {
+    if (locked() || hotkeyCapturing) return;
+    const next = otherLang(lang);
+    const btn = $('btn-lang');
+    btn.disabled = true;
+    try {
+      await invoke('set_language', { language: next });
+    } catch (e) {
+      // save_failed: the language is applied (and the tray relabelled), only
+      // not written to disk. Switch anyway and say so after the reload.
+      if (errCode(e) !== 'save_failed') {
+        showNotice(errMsg(e));
+        renderLangButton();
+        return;
+      }
+      const ss = storage('sessionStorage');
+      try {
+        if (ss) ss.setItem(PENDING_NOTICE_KEY, 'save_failed');
+      } catch (_) {
+        /* the notice is lost; the banner logic still works */
+      }
+    }
+    useLanguage(next);
+    location.reload();
+  }
+
+  /** Shows a notice left by switchLanguage before the reload. */
+  function showPendingNotice() {
+    const ss = storage('sessionStorage');
+    try {
+      const code = ss && ss.getItem(PENDING_NOTICE_KEY);
+      if (!code) return;
+      ss.removeItem(PENDING_NOTICE_KEY);
+      showNotice(errMsg(code));
+    } catch (_) {
+      /* nothing to show */
+    }
+  }
+
   // ------------------------------------------------------------ calibration
   function startCountdown(seconds, template) {
     stopCountdown();
@@ -909,6 +1034,8 @@
     document.querySelectorAll('[data-copy]').forEach((b) => {
       b.addEventListener('click', () => openOrCopyLink($(b.getAttribute('data-copy')).href));
     });
+
+    $('btn-lang').addEventListener('click', switchLanguage);
 
     $('notice-close').addEventListener('click', () => {
       $('notice').hidden = true;
@@ -1034,8 +1161,10 @@
   }
 
   async function init() {
+    useLanguage(cachedLanguage());
     applyStrings();
     bindEvents();
+    showPendingNotice();
     await tauri.event.listen('state-changed', (e) => {
       const p = e && e.payload;
       if (p && typeof p.normal_available === 'boolean') normalAvailable = p.normal_available;

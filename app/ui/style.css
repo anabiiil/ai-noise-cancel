@@ -2,7 +2,9 @@
 
 :root {
   color-scheme: light dark;
-  --font: "SF Arabic", "Geeza Pro", "Segoe UI", "Tahoma", "Noto Sans Arabic", system-ui, sans-serif;
+  --font-ar: "SF Arabic", "Geeza Pro", "Segoe UI", "Tahoma", "Noto Sans Arabic", system-ui, sans-serif;
+  --font: var(--font-ar);
+  --font-en: system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, "SF Arabic", "Noto Sans Arabic", sans-serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
 
   --bg: #f3f4f6;
@@ -71,6 +73,9 @@
 
 html, body { margin: 0; padding: 0; }
 
+/* English text reads better in a Latin-first stack; Arabic keeps its own. */
+html[lang="en"] { --font: var(--font-en); }
+
 body {
   font-family: var(--font);
   font-size: 14px;
@@ -109,6 +114,12 @@ body {
   direction: ltr;
   unicode-bidi: isolate;
 }
+
+.topbar-end { display: flex; align-items: center; gap: 8px; }
+/* Names the other language; the button carries that language's lang/dir. */
+.lang-switch { white-space: nowrap; }
+.lang-switch:lang(ar) { font-family: var(--font-ar); }
+.lang-switch:lang(en) { font-family: var(--font-en); }
 
 .chip {
   display: inline-flex;
@@ -225,7 +236,8 @@ kbd.kbd {
   border: 1px solid var(--border);
   border-bottom-width: 2px;
 }
-kbd.kbd.listening { font-family: var(--font); direction: rtl; border-color: var(--focus); }
+/* The prompt shown while listening is text: it follows the page direction. */
+kbd.kbd.listening { font-family: var(--font); direction: inherit; border-color: var(--focus); }
 
 /* ---- buttons & inputs ---- */
 .btn {
@@ -268,7 +280,7 @@ kbd.kbd.listening { font-family: var(--font); direction: rtl; border-color: var(
 .field label, .field .label { display: block; margin-bottom: 4px; font-weight: 600; font-size: 13px; }
 .field-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
 .field-head label { margin: 0; }
-.value { font-variant-numeric: tabular-nums; color: var(--muted); direction: rtl; unicode-bidi: isolate; }
+.value { font-variant-numeric: tabular-nums; color: var(--muted); unicode-bidi: isolate; }
 
 .input {
   width: 100%;
@@ -415,9 +427,11 @@ select.input { text-overflow: ellipsis; }
   font-size: 11px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-  direction: ltr;
 }
-.meter-scale { flex-direction: row-reverse; }
+/* Labels run from the side the fill starts on (inline-start: right in
+   Arabic, left in English), like the fill and the threshold marker. Each
+   label stays LTR so "−80" never renders as "80−". */
+.meter-scale span { direction: ltr; unicode-bidi: isolate; }
 .meter-foot {
   display: flex;
   flex-wrap: wrap;

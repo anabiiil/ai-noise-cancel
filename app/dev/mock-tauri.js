@@ -24,6 +24,19 @@
   ];
   const cal = { level_db: -24.3, distance_cm: 15, noise_floor_db: -58.2 };
 
+  // The mock's own "settings file" for the language, so a switch survives the
+  // reload the UI does (the app's own cache key is separate: get_state stays
+  // the source of truth). ?lang=ar|en overrides it.
+  const MOCK_LANG_KEY = 'anc.mock.language';
+  const storedLang = () => {
+    try {
+      return localStorage.getItem(MOCK_LANG_KEY);
+    } catch (_) {
+      return null;
+    }
+  };
+  const startLang = params.get('lang') || storedLang() || 'ar';
+
   const state = {
     settings: {
       version: 1,
@@ -40,6 +53,8 @@
       calibrations: [{ device: inputs[0].key, cal }],
       ai_cleanup: false,
       keep_running_in_background: false,
+      // Like the backend: anything but "en" loads as Arabic.
+      language: startLang === 'en' ? 'en' : 'ar',
     },
     inputs,
     outputs,
@@ -168,6 +183,7 @@
           ai_failed: state.ai_failed,
           ai_auto_disabled: state.ai_auto_disabled,
           ai_active: state.ai_active,
+          language: state.settings.language,
         },
       }),
     );
@@ -298,6 +314,26 @@
     set_start_at_login: async ({ on }) => { state.settings.start_at_login = on; return null; },
     set_keep_running_in_background: async ({ on }) => {
       state.settings.keep_running_in_background = on;
+      return null;
+    },
+    set_language: async ({ language }) => {
+      if (language !== 'ar' && language !== 'en') throw 'invalid_value';
+      state.settings.language = language;
+      // Stands for the backend's in-memory settings, which outlive a webview
+      // reload. Drop ?lang= so it does not override the switch on reload.
+      try {
+        localStorage.setItem(MOCK_LANG_KEY, language);
+      } catch (_) {
+        /* the switch still applies until the next reload */
+      }
+      if (params.has('lang')) {
+        const url = new URL(location.href);
+        url.searchParams.delete('lang');
+        history.replaceState(null, '', url);
+      }
+      emit();
+      // ?langsave=fail: applied but not saved, like a failed settings write.
+      if (params.get('langsave') === 'fail') throw 'save_failed';
       return null;
     },
     ack_first_run: async () => { state.settings.first_run_done = true; emit(); return null; },
