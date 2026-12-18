@@ -145,9 +145,15 @@ impl AiPath {
         self.want && !self.auto_disabled && self.enhancer.state() == EnhancerState::Ready
     }
 
-    /// Delay of the AI path from raw input to output.
+    /// Delay of the AI path from raw input to output: with the margin in
+    /// use once the path runs, else the one it would start with.
     pub(crate) fn total_latency(&self) -> usize {
-        self.margin_for(self.block_hint) + self.enhancer.latency_samples()
+        let margin = if self.running() {
+            self.margin
+        } else {
+            self.margin_for(self.block_hint)
+        };
+        margin + self.enhancer.latency_samples()
     }
 
     fn margin_for(&self, block: usize) -> usize {

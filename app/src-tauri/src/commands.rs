@@ -201,12 +201,12 @@ impl AppInner {
 
     pub fn ai_status(&self) -> AiStatus {
         match &self.engine {
-            Some(e) => AiStatus {
-                ready: e.ai_state() == Some(EnhancerState::Ready),
-                failed: e.ai_state() == Some(EnhancerState::Failed),
-                auto_disabled: e.ai_auto_disabled(),
-                active: e.ai_active(),
-            },
+            Some(e) => ai_status(
+                self.settings.ai_cleanup,
+                e.ai_state(),
+                e.ai_auto_disabled(),
+                e.ai_active(),
+            ),
             None => AiStatus::default(),
         }
     }
@@ -227,13 +227,12 @@ impl AppInner {
         }
     }
 
-    /// Stores the AI setting and applies it; turning it on also ends an
-    /// auto-disable. A failed save is returned after it is applied.
+    /// Stores the AI setting and applies it, ending any auto-disable (on
+    /// lets AI run again; off leaves nothing to report). A failed save is
+    /// returned after it is applied.
     pub fn set_ai_cleanup(&mut self, on: bool) -> Result<(), String> {
-        if on {
-            if let Some(engine) = &self.engine {
-                engine.clear_ai_auto_disable();
-            }
+        if let Some(engine) = &self.engine {
+            engine.clear_ai_auto_disable();
         }
         self.settings.ai_cleanup = on;
         self.params.set_ai_cleanup(on);
@@ -362,6 +361,22 @@ impl AppInner {
             Some(current) if Arc::ptr_eq(current, engine) => Ok(samples),
             _ => Err("device_changed".into()),
         }
+    }
+}
+
+/// What the UI and tray are told about AI cleanup, from the setting and the
+/// engine's view. An auto-disable only counts while the setting is on.
+pub fn ai_status(
+    setting: bool,
+    state: Option<EnhancerState>,
+    auto_disabled: bool,
+    active: bool,
+) -> AiStatus {
+    AiStatus {
+        ready: state == Some(EnhancerState::Ready),
+        failed: state == Some(EnhancerState::Failed),
+        auto_disabled: setting && auto_disabled,
+        active,
     }
 }
 
@@ -1182,6 +1197,22 @@ mod tests {
         assert!(!app.snapshot().ai_cleanup);
         assert_eq!(app.set_ai_cleanup(true), Ok(()));
         assert!(app.params.ai_cleanup() && app.settings.ai_cleanup);
+    }
+
+    #[test]
+    fn ai_status_reports_ready_failed_and_auto_disabled() {
+        use EnhancerState::*;
+        let s = ai_status(true, Some(Ready), false, true);
+        assert!(s.ready && !s.failed && !s.auto_disabled && s.active);
+        let s = ai_status(true, Some(Ready), true, false);
+        assert!(s.ready && s.auto_disabled && !s.active);
+        // Switched off: an old latch is not reported.
+        assert!(!ai_status(false, Some(Ready), true, false).auto_disabled);
+        let s = ai_status(true, Some(Failed), false, false);
+        assert!(s.failed && !s.ready);
+        let s = ai_status(true, Some(Loading), false, false);
+        assert!(!s.ready && !s.failed);
+        assert_eq!(ai_status(true, None, false, false), AiStatus::default());
     }
 
     #[test]

@@ -104,6 +104,9 @@ pub fn process_samples(input: &[f32], opts: &OfflineOpts) -> Result<Vec<f32>> {
     for block in out.chunks_mut(BLOCK) {
         p.process(block);
     }
+    if opts.ai && !(p.ai_active() && p.ai_misses() == 0) {
+        bail!("the AI enhancer stopped part-way; the output would be partly classic");
+    }
     Ok(out)
 }
 

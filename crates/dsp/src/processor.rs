@@ -1108,6 +1108,60 @@ mod tests {
         }
 
         #[test]
+        fn reported_latency_stays_true_when_the_callback_size_changes() {
+            // The margin is fixed while the path runs; a new callback size
+            // applies only from the next start, and the report follows the
+            // margin in use, not the hint.
+            for (first, later) in [(128, 512), (128, 48), (512, 128)] {
+                let (mut p, fake) = ai_processor(first);
+                p.set_ai(true);
+                p.set_mode(Mode::Normal);
+                let mut input: Vec<f32> = noise(ms(700), 12).iter().map(|x| x * 0.05).collect();
+                let at = ms(500) + 3;
+                input[at] = 0.9;
+                let out = run_ai(&mut p, &fake, &input, 128, |p, _, pos| {
+                    if pos >= ms(300) {
+                        p.set_block_hint(later);
+                    }
+                });
+                assert!(p.ai_active());
+                let lat = p.latency_samples();
+                assert_eq!(lat, ai_latency(first), "{first} -> {later}");
+                let peak = out
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                    .unwrap()
+                    .0;
+                assert_eq!(peak - at, lat, "{first} -> {later}");
+                // Off and back on: the new size is used and reported.
+                p.set_ai(false);
+                run_ai(&mut p, &fake, &input[..ms(100)], 128, |_, _, _| {});
+                assert_eq!(p.latency_samples(), 480);
+                p.set_ai(true);
+                let out = run_ai(&mut p, &fake, &input, 128, |p, _, pos| {
+                    if pos == 128 {
+                        // Warming up: already the latency it will settle at.
+                        assert_eq!(p.normal_latency_samples(), ai_latency(later));
+                    }
+                });
+                assert!(p.ai_active());
+                assert_eq!(p.latency_samples(), ai_latency(later));
+                let peak = out
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                    .unwrap()
+                    .0;
+                assert_eq!(
+                    peak - at,
+                    ai_latency(later),
+                    "{first} -> {later}, restarted"
+                );
+            }
+        }
+
+        #[test]
         fn ai_toggle_while_normal_runs_has_no_discontinuity() {
             for block in [48, 128, 512] {
                 let (mut p, fake) = ai_processor(block);
