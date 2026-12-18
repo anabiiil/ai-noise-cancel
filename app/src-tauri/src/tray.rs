@@ -19,6 +19,7 @@ const AUTO_BYPASSED: &str = "تم الإيقاف تلقائياً";
 const STATUS_RUNNING: &str = "الصوت شغال";
 const STATUS_STOPPED: &str = "مفيش صوت — الجهاز مش متاح";
 const STATUS_DEVICE_LOST: &str = "المايك أو المخرج مش موجود";
+const STATUS_AI_AUTO_OFF: &str = "الصوت شغال — الذكاء الاصطناعي اتقفل تلقائياً";
 const APP_NAME: &str = "AI Noise Cancel";
 
 /// Emitted when the main window is shown or hidden to the tray.
@@ -39,9 +40,11 @@ struct Tray {
     icon: TrayIcon<Wry>,
 }
 
-/// The disabled first line of the menu: whether audio flows at all.
-pub fn status_line(status: &EngineStatus) -> &'static str {
+/// The disabled first line of the menu: whether audio flows at all, and
+/// whether AI cleanup was turned off because the machine could not keep up.
+pub fn status_line(status: &EngineStatus, ai_auto_disabled: bool) -> &'static str {
     match status {
+        EngineStatus::Running if ai_auto_disabled => STATUS_AI_AUTO_OFF,
         EngineStatus::Running => STATUS_RUNNING,
         EngineStatus::Stopped => STATUS_STOPPED,
         EngineStatus::DeviceLost { .. } => STATUS_DEVICE_LOST,
@@ -49,14 +52,17 @@ pub fn status_line(status: &EngineStatus) -> &'static str {
     }
 }
 
-pub fn tooltip(mode: Mode, status: &EngineStatus) -> String {
+pub fn tooltip(mode: Mode, status: &EngineStatus, ai_auto_disabled: bool) -> String {
     let mode = match mode {
         Mode::Off => LABEL_OFF,
         Mode::Normal => LABEL_NORMAL,
     };
     match status {
-        EngineStatus::Running => format!("{APP_NAME}: {mode}"),
-        other => format!("{APP_NAME}: {mode} ({})", status_line(other)),
+        EngineStatus::Running if !ai_auto_disabled => format!("{APP_NAME}: {mode}"),
+        other => format!(
+            "{APP_NAME}: {mode} ({})",
+            status_line(other, ai_auto_disabled)
+        ),
     }
 }
 
@@ -64,7 +70,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let status = MenuItem::with_id(
         app,
         ID_STATUS,
-        status_line(&EngineStatus::Stopped),
+        status_line(&EngineStatus::Stopped, false),
         false,
         None::<&str>,
     )?;
@@ -83,7 +89,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let mut builder = TrayIconBuilder::with_id("main")
         .menu(&menu)
         .show_menu_on_left_click(true)
-        .tooltip(tooltip(Mode::Off, &EngineStatus::Stopped))
+        .tooltip(tooltip(Mode::Off, &EngineStatus::Stopped, false))
         .on_menu_event(on_menu_event);
     builder = builder.icon(match app.default_window_icon() {
         Some(icon) => icon.clone(),
@@ -136,13 +142,17 @@ pub fn refresh(app: &AppHandle, snap: &StateSnapshot) {
     let Some(tray) = app.try_state::<Tray>() else {
         return;
     };
-    let _ = tray.status.set_text(status_line(&snap.status));
+    let _ = tray
+        .status
+        .set_text(status_line(&snap.status, snap.ai_auto_disabled));
     let _ = tray.off.set_checked(snap.mode == Mode::Off);
     let _ = tray.normal.set_checked(snap.mode == Mode::Normal);
     let _ = tray.normal.set_enabled(snap.normal_available);
-    let _ = tray
-        .icon
-        .set_tooltip(Some(tooltip(snap.mode, &snap.status)));
+    let _ = tray.icon.set_tooltip(Some(tooltip(
+        snap.mode,
+        &snap.status,
+        snap.ai_auto_disabled,
+    )));
 }
 
 #[cfg(test)]
@@ -152,11 +162,11 @@ mod tests {
     #[test]
     fn tooltip_shows_mode_and_auto_bypass() {
         assert_eq!(
-            tooltip(Mode::Normal, &EngineStatus::Running),
+            tooltip(Mode::Normal, &EngineStatus::Running, false),
             "AI Noise Cancel: عادي"
         );
         assert_eq!(
-            tooltip(Mode::Off, &EngineStatus::AutoBypassed),
+            tooltip(Mode::Off, &EngineStatus::AutoBypassed, false),
             "AI Noise Cancel: إيقاف (تم الإيقاف تلقائياً)"
         );
     }
@@ -168,10 +178,11 @@ mod tests {
             output: false,
         };
         let lines = [
-            status_line(&EngineStatus::Running),
-            status_line(&EngineStatus::Stopped),
-            status_line(&lost),
-            status_line(&EngineStatus::AutoBypassed),
+            status_line(&EngineStatus::Running, false),
+            status_line(&EngineStatus::Stopped, false),
+            status_line(&lost, false),
+            status_line(&EngineStatus::AutoBypassed, false),
+            status_line(&EngineStatus::Running, true),
         ];
         for (i, a) in lines.iter().enumerate() {
             for b in &lines[i + 1..] {
@@ -179,16 +190,34 @@ mod tests {
             }
         }
         assert_eq!(
-            status_line(&EngineStatus::Stopped),
+            status_line(&EngineStatus::Stopped, false),
             "مفيش صوت — الجهاز مش متاح"
         );
         assert_eq!(
-            tooltip(Mode::Off, &EngineStatus::Stopped),
+            tooltip(Mode::Off, &EngineStatus::Stopped, false),
             "AI Noise Cancel: إيقاف (مفيش صوت — الجهاز مش متاح)"
         );
         assert_eq!(
-            tooltip(Mode::Normal, &lost),
+            tooltip(Mode::Normal, &lost, false),
             "AI Noise Cancel: عادي (المايك أو المخرج مش موجود)"
         );
+    }
+
+    #[test]
+    fn ai_auto_disable_shows_in_the_status_line_and_tooltip() {
+        assert_eq!(
+            status_line(&EngineStatus::Running, true),
+            "الصوت شغال — الذكاء الاصطناعي اتقفل تلقائياً"
+        );
+        assert_eq!(
+            tooltip(Mode::Normal, &EngineStatus::Running, true),
+            "AI Noise Cancel: عادي (الصوت شغال — الذكاء الاصطناعي اتقفل تلقائياً)"
+        );
+        // A device loss is the more important line.
+        let lost = EngineStatus::DeviceLost {
+            input: false,
+            output: true,
+        };
+        assert_eq!(status_line(&lost, true), "المايك أو المخرج مش موجود");
     }
 }

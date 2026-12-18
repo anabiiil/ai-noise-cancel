@@ -33,6 +33,9 @@ pub struct Settings {
     pub start_at_login: bool,
     pub first_run_done: bool,
     pub calibrations: Vec<StoredCalibration>,
+    /// AI cleanup (DeepFilterNet) in Normal. Off in files without it; the
+    /// file version is unchanged because `#[serde(default)]` fills it in.
+    pub ai_cleanup: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -70,6 +73,7 @@ impl Default for Settings {
             start_at_login: false,
             first_run_done: false,
             calibrations: Vec::new(),
+            ai_cleanup: false,
         }
     }
 }
@@ -304,6 +308,7 @@ mod tests {
         assert!(!s.start_at_login);
         assert!(!s.first_run_done);
         assert!(s.calibrations.is_empty());
+        assert!(!s.ai_cleanup);
     }
 
     #[test]
@@ -377,11 +382,13 @@ mod tests {
             last_active_mode: Mode::Off,
             start_at_login: true,
             first_run_done: true,
+            ai_cleanup: true,
             ..Settings::default()
         };
         upsert_calibration(&mut s, key("a", "Mic"), None, cal(-30.0));
         save(&s, &path).unwrap();
         let back = load(&path).settings;
+        assert!(back.ai_cleanup);
         assert_eq!(
             serde_json::to_value(&back).unwrap(),
             serde_json::to_value(&s).unwrap()
@@ -439,7 +446,26 @@ mod tests {
         assert_eq!(s.hotkey, d.hotkey);
         assert_eq!(s.last_active_mode, d.last_active_mode);
         assert!(s.calibrations.is_empty());
+        assert!(
+            !s.ai_cleanup,
+            "files from before AI cleanup load with it off"
+        );
         assert!(path.exists(), "a loadable file must not be renamed");
+    }
+
+    #[test]
+    fn ai_cleanup_loads_and_a_wrong_type_is_corrupt() {
+        let dir = tmp();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"version":1,"ai_cleanup":true}"#).unwrap();
+        let outcome = load(&path);
+        assert!(outcome.settings.ai_cleanup);
+        assert_eq!(outcome.settings.version, 1);
+        // Like any other wrongly typed field: backed up, defaults used.
+        std::fs::write(&path, r#"{"version":1,"ai_cleanup":"yes"}"#).unwrap();
+        let outcome = load(&path);
+        assert!(!outcome.settings.ai_cleanup);
+        assert!(!path.exists());
     }
 
     #[test]

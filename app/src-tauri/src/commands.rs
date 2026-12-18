@@ -14,7 +14,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use anc_dsp::{measure_noise_floor_db, measure_speech_level_db, Calibration, MeterSnapshot, Mode};
+use anc_ai::AiWorker;
+use anc_dsp::{
+    measure_noise_floor_db, measure_speech_level_db, Calibration, EnhancerSource, EnhancerState,
+    MeterSnapshot, Mode,
+};
 use anc_engine::{
     list_inputs, list_outputs, resolve_key, DeviceInfo, DeviceKey, Engine, EngineConfig,
     EngineStatus, KeyMatch, SharedParams,
@@ -90,6 +94,25 @@ pub struct StateSnapshot {
     pub calibrated: bool,
     /// Normal can be switched on now: calibrated and an engine is running.
     pub normal_available: bool,
+    /// The AI cleanup setting.
+    pub ai_cleanup: bool,
+    /// The AI model is loaded in the running engine.
+    pub ai_ready: bool,
+    /// The AI model could not load or failed; classic Normal runs.
+    pub ai_failed: bool,
+    /// AI was turned off after the worker repeatedly fell behind.
+    pub ai_auto_disabled: bool,
+    /// The output currently follows the AI path.
+    pub ai_active: bool,
+}
+
+/// What the engine says about AI cleanup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AiStatus {
+    pub ready: bool,
+    pub failed: bool,
+    pub auto_disabled: bool,
+    pub active: bool,
 }
 
 /// Clears [`AppInner::busy`] when dropped, also during a panic. Create it
@@ -151,9 +174,10 @@ impl AppInner {
     }
 
     /// Writes the settings and the applied calibration to the engine in one
-    /// seqlock write.
+    /// seqlock write (the AI flag is a separate atomic).
     pub fn push_params(&self) {
         let s = &self.settings;
+        self.params.set_ai_cleanup(s.ai_cleanup);
         self.params.set_all(
             s.max_distance_cm,
             s.noise_strength,
@@ -175,14 +199,45 @@ impl AppInner {
             .is_some_and(|e| e.status() != EngineStatus::Stopped)
     }
 
+    pub fn ai_status(&self) -> AiStatus {
+        match &self.engine {
+            Some(e) => AiStatus {
+                ready: e.ai_state() == Some(EnhancerState::Ready),
+                failed: e.ai_state() == Some(EnhancerState::Failed),
+                auto_disabled: e.ai_auto_disabled(),
+                active: e.ai_active(),
+            },
+            None => AiStatus::default(),
+        }
+    }
+
     pub fn snapshot(&self) -> StateSnapshot {
         let calibrated = self.calibrated();
+        let ai = self.ai_status();
         StateSnapshot {
             mode: self.params.mode(),
             status: self.status(),
             calibrated,
             normal_available: calibrated && self.engine_ready(),
+            ai_cleanup: self.settings.ai_cleanup,
+            ai_ready: ai.ready,
+            ai_failed: ai.failed,
+            ai_auto_disabled: ai.auto_disabled,
+            ai_active: ai.active,
         }
+    }
+
+    /// Stores the AI setting and applies it; turning it on also ends an
+    /// auto-disable. A failed save is returned after it is applied.
+    pub fn set_ai_cleanup(&mut self, on: bool) -> Result<(), String> {
+        if on {
+            if let Some(engine) = &self.engine {
+                engine.clear_ai_auto_disable();
+            }
+        }
+        self.settings.ai_cleanup = on;
+        self.params.set_ai_cleanup(on);
+        self.save()
     }
 
     pub fn set_mode(&mut self, mode: Mode) -> Result<(), String> {
@@ -507,7 +562,16 @@ fn restart_engine(
     // only reference.
     drop(old);
     let cfg = cfg.ok_or("no_devices")?;
-    let engine = Engine::start(cfg, params).map_err(|e| {
+    // One AI worker per engine; it loads the model only once the AI
+    // setting asks for it. Without one, AI cleanup is simply unavailable.
+    let ai = match AiWorker::spawn() {
+        Ok(w) => Some(Arc::new(w) as Arc<dyn EnhancerSource>),
+        Err(e) => {
+            eprintln!("AI cleanup unavailable: {e:#}");
+            None
+        }
+    };
+    let engine = Engine::start_with_ai(cfg, params, ai).map_err(|e| {
         eprintln!("cannot start the audio engine: {e:#}");
         "engine_start_failed".to_string()
     })?;
@@ -615,6 +679,14 @@ pub struct AppState {
     pub settings_save_blocked: bool,
     /// False when the saved hotkey could not be registered.
     pub hotkey_active: bool,
+    /// The AI model is loaded in the running engine.
+    pub ai_ready: bool,
+    /// The AI model could not load or failed; classic Normal runs.
+    pub ai_failed: bool,
+    /// AI was turned off after the worker repeatedly fell behind.
+    pub ai_auto_disabled: bool,
+    /// The output currently follows the AI path (latency includes it).
+    pub ai_active: bool,
 }
 
 /// `MeterSnapshot` with `Serialize`.
@@ -632,6 +704,7 @@ pub async fn get_state(app: AppHandle) -> Result<AppState, String> {
         let (inputs, outputs) = (list_inputs(), list_outputs());
         let state = shared(&app);
         let inner = state.lock();
+        let ai = inner.ai_status();
         Ok(AppState {
             settings: inner.settings.clone(),
             has_virtual_mic: outputs.iter().any(|d| d.is_virtual_mic),
@@ -643,6 +716,10 @@ pub async fn get_state(app: AppHandle) -> Result<AppState, String> {
             latency_ms: inner.engine.as_ref().map_or(0.0, |e| e.latency_ms()),
             settings_save_blocked: !inner.save_allowed,
             hotkey_active: inner.hotkey_active,
+            ai_ready: ai.ready,
+            ai_failed: ai.failed,
+            ai_auto_disabled: ai.auto_disabled,
+            ai_active: ai.active,
         })
     })
     .await
@@ -848,6 +925,18 @@ pub async fn clear_auto_bypass(app: AppHandle) -> Result<(), String> {
         }
         notify(&app);
         Ok(())
+    })
+    .await
+}
+
+/// Turns AI cleanup on or off; on also ends an AI auto-disable (the
+/// banner's "رجّعه").
+#[tauri::command]
+pub async fn set_ai_cleanup(app: AppHandle, on: bool) -> Result<(), String> {
+    run_blocking(move || {
+        let result = shared(&app).lock().set_ai_cleanup(on);
+        notify(&app);
+        result
     })
     .await
 }
@@ -1074,6 +1163,36 @@ mod tests {
         assert_eq!(app.settings.output, Some(key("bh-2", "BlackHole 2ch")));
         assert!(app.calibrated());
         assert_eq!(app.params.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn ai_cleanup_setting_is_pushed_and_reported() {
+        let mut app = inner(Settings {
+            ai_cleanup: true,
+            ..calibrated_settings(Mode::Normal)
+        });
+        assert!(app.params.ai_cleanup(), "pushed at start");
+        let snap = app.snapshot();
+        assert!(snap.ai_cleanup);
+        // No engine: nothing loaded, nothing to report.
+        assert!(!snap.ai_ready && !snap.ai_failed && !snap.ai_auto_disabled && !snap.ai_active);
+        assert_eq!(app.set_ai_cleanup(false), Ok(()));
+        assert!(!app.params.ai_cleanup());
+        assert!(!app.settings.ai_cleanup);
+        assert!(!app.snapshot().ai_cleanup);
+        assert_eq!(app.set_ai_cleanup(true), Ok(()));
+        assert!(app.params.ai_cleanup() && app.settings.ai_cleanup);
+    }
+
+    #[test]
+    fn ai_cleanup_change_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut app = AppInner::new(Settings::default(), true, path.clone());
+        assert_eq!(app.set_ai_cleanup(true), Ok(()));
+        assert!(settings::load(&path).settings.ai_cleanup);
+        assert_eq!(app.set_ai_cleanup(false), Ok(()));
+        assert!(!settings::load(&path).settings.ai_cleanup);
     }
 
     #[test]

@@ -13,6 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+anc-ai = { path = "../../crates/ai" }
 anc-dsp = { path = "../../crates/dsp" }
 anc-engine = { path = "../../crates/engine" }
 anyhow = "1"

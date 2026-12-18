@@ -22,6 +22,10 @@
         <p data-t="banners.autoBypassed"></p>
         <button id="btn-resume" type="button" class="btn" data-t="banners.resume"></button>
       </div>
+      <div id="banner-ai" class="banner warn" role="alert" hidden>
+        <p data-t="banners.aiAutoDisabled"></p>
+        <button id="btn-ai-resume" type="button" class="btn" data-t="banners.aiResume"></button>
+      </div>
       <div id="banner-lost" class="banner danger" role="alert" hidden>
         <p data-t="banners.deviceLost"></p>
       </div>
@@ -191,6 +195,16 @@
           <h2 id="tune-title" data-t="tune.title"></h2>
 
           <div class="field">
+            <label class="switch">
+              <input id="chk-ai" type="checkbox" aria-describedby="help-ai ai-status">
+              <span class="switch-track" aria-hidden="true"></span>
+              <span data-t="tune.ai"></span>
+            </label>
+            <p id="help-ai" class="hint" data-t="tune.aiHelp"></p>
+            <p id="ai-status" class="hint" role="status"></p>
+          </div>
+
+          <div class="field">
             <div class="field-head">
               <label for="rng-distance" data-t="tune.maxDistance"></label>
               <output id="out-distance" for="rng-distance" class="value"></output>
@@ -205,7 +219,7 @@
               <output id="out-noise" for="rng-noise" class="value"></output>
             </div>
             <input id="rng-noise" class="range" type="range" min="0" max="1" step="0.05" aria-describedby="help-noise">
-            <p id="help-noise" class="hint" data-t="tune.noiseHelp"></p>
+            <p id="help-noise" class="hint"></p>
           </div>
 
           <div class="field">

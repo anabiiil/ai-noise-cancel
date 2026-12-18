@@ -313,6 +313,7 @@ select.input { text-overflow: ellipsis; }
 .switch input:checked + .switch-track::after { inset-inline-start: 19px; }
 .switch input:focus-visible + .switch-track { outline: 2px solid var(--focus); outline-offset: 2px; }
 .switch input:disabled + .switch-track { opacity: .5; }
+.field .switch { display: flex; margin: 0 0 4px; }
 
 /* segmented mode switch */
 .seg {

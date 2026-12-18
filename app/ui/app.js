@@ -13,8 +13,11 @@
   const CAL_DISTANCE_MAX = 150;
   const SILENCE_SECONDS = 2;
   const SPEECH_SECONDS = 3;
+  // App-added latency targets; AI cleanup adds the model and its queue.
   const LATENCY_WARN_MS = 20;
   const LATENCY_HIGH_MS = 30;
+  const LATENCY_WARN_AI_MS = 60;
+  const LATENCY_HIGH_AI_MS = 70;
 
   /** Wraps `s` so digits and signs keep their order inside Arabic text. */
   const ltr = (s) => '⁦' + s + '⁩';
@@ -229,6 +232,7 @@
     const kind = statusKind();
     $('banner-save').hidden = !S.settings_save_blocked;
     $('banner-auto').hidden = kind !== 'AutoBypassed';
+    $('banner-ai').hidden = !(S.ai_auto_disabled && S.settings.ai_cleanup && kind !== 'Stopped');
     $('banner-lost').hidden = kind !== 'DeviceLost';
     $('banner-stopped').hidden = !(kind === 'Stopped' && devicesCommitted());
     $('btn-retry').disabled = locked();
@@ -368,6 +372,10 @@
     const noise = $('rng-noise');
     if (force || document.activeElement !== noise) noise.value = String(st.noise_strength);
     setText($('out-noise'), fmt(STR.tune.noiseValue, { n: num(Number(noise.value), 2) }));
+    setText($('help-noise'), st.ai_cleanup ? STR.tune.noiseHelpAi : STR.tune.noiseHelp);
+    const ai = $('chk-ai');
+    if (force || document.activeElement !== ai) ai.checked = !!st.ai_cleanup;
+    setText($('ai-status'), aiStatusText());
     const range = $('sel-range');
     if (force || document.activeElement !== range) {
       range.value = rangeOptionFor(st.gate_range_db);
@@ -379,6 +387,15 @@
     if (force || document.activeElement !== login) login.checked = !!st.start_at_login;
 
     renderLatency();
+  }
+
+  /** "بيجهّز…" while the model loads in a running engine; a note if it failed. */
+  function aiStatusText() {
+    if (!S.settings.ai_cleanup) return '';
+    if (S.ai_failed) return STR.tune.aiFailed;
+    const kind = statusKind();
+    if (!S.ai_ready && (kind === 'Running' || kind === 'AutoBypassed')) return STR.tune.aiLoading;
+    return '';
   }
 
   /** Option value for a stored range; unexpected values snap to the nearest option. */
@@ -455,12 +472,15 @@
       return;
     }
     setText(el, fmt(STR.meter.latency, { n: ms1(ms) }));
-    const high = ms > LATENCY_HIGH_MS;
-    const mid = ms > LATENCY_WARN_MS;
+    const warnAt = S.ai_active ? LATENCY_WARN_AI_MS : LATENCY_WARN_MS;
+    const highAt = S.ai_active ? LATENCY_HIGH_AI_MS : LATENCY_HIGH_MS;
+    const high = ms > highAt;
+    const mid = ms > warnAt;
     el.className = 'latency' + (high ? ' high' : mid ? ' warn' : '');
     warn.hidden = !mid;
     warn.className = 'latency-warning' + (high ? ' high' : '');
-    setText(warn, high ? STR.meter.latencyHigh : STR.meter.latencyWarn);
+    const limit = num(high ? highAt : warnAt) + ' ' + STR.units.ms;
+    setText(warn, fmt(high ? STR.meter.latencyHigh : STR.meter.latencyWarn, { n: limit }));
   }
 
   // ----------------------------------------------------------------- hotkey
@@ -741,6 +761,11 @@
     if (!ok && S) renderMain(true);
   }
 
+  async function setAiCleanup(on) {
+    const ok = await run(() => invoke('set_ai_cleanup', { on }));
+    if (!ok && S) renderMain(true);
+  }
+
   async function retryEngine() {
     $('btn-retry').disabled = true;
     await run(() => invoke('retry_engine'));
@@ -894,6 +919,8 @@
     });
 
     $('btn-resume').addEventListener('click', resumeAfterAutoBypass);
+    $('btn-ai-resume').addEventListener('click', () => setAiCleanup(true));
+    $('chk-ai').addEventListener('change', () => setAiCleanup($('chk-ai').checked));
     $('btn-retry').addEventListener('click', retryEngine);
 
     // Mode switch.

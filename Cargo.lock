@@ -32,6 +32,7 @@ dependencies = [
 name = "ai-noise-cancel"
 version = "0.1.0"
 dependencies = [
+ "anc-ai",
  "anc-dsp",
  "anc-engine",
  "anyhow",

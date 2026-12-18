@@ -38,6 +38,7 @@
       start_at_login: false,
       first_run_done: true,
       calibrations: [{ device: inputs[0].key, cal }],
+      ai_cleanup: false,
     },
     inputs,
     outputs,
@@ -48,6 +49,18 @@
     latency_ms: 11.4,
     settings_save_blocked: false,
     hotkey_active: true,
+    ai_ready: false,
+    ai_failed: false,
+    ai_auto_disabled: false,
+    ai_active: false,
+  };
+
+  // AI cleanup on and running; the model "loads" in 1.5 s when switched on.
+  const aiOn = () => {
+    state.settings.ai_cleanup = true;
+    state.ai_ready = true;
+    state.ai_active = state.mode === 'Normal';
+    state.latency_ms = state.ai_active ? 57.3 : 11.4;
   };
 
   switch (screen) {
@@ -107,6 +120,27 @@
     case 'saveblocked':
       state.settings_save_blocked = true;
       break;
+    case 'ai':
+      aiOn();
+      break;
+    case 'ai-loading':
+      // Switched on, model still loading (?loading=hold keeps it loading).
+      state.settings.ai_cleanup = true;
+      break;
+    case 'ai-auto-off':
+      aiOn();
+      state.ai_active = false;
+      state.ai_auto_disabled = true;
+      state.latency_ms = 11.4;
+      break;
+    case 'ai-failed':
+      state.settings.ai_cleanup = true;
+      state.ai_failed = true;
+      break;
+    case 'ai-latency-warn':
+      aiOn();
+      state.latency_ms = params.get('ms') ? Number(params.get('ms')) : 63.8;
+      break;
     default:
       break;
   }
@@ -120,6 +154,11 @@
           status: state.status,
           calibrated: state.calibration.kind === 'exact',
           normal_available: state.calibration.kind === 'exact' && state.status !== 'Stopped',
+          ai_cleanup: state.settings.ai_cleanup,
+          ai_ready: state.ai_ready,
+          ai_failed: state.ai_failed,
+          ai_auto_disabled: state.ai_auto_disabled,
+          ai_active: state.ai_active,
         },
       }),
     );
@@ -182,7 +221,26 @@
       if (mode === 'Normal' && state.calibration.kind !== 'exact') throw 'needs_calibration';
       state.mode = mode;
       if (mode === 'Normal') state.status = 'Running';
+      state.ai_active = mode === 'Normal' && state.settings.ai_cleanup && state.ai_ready && !state.ai_auto_disabled;
+      state.latency_ms = state.ai_active ? 57.3 : 11.4;
       emit();
+      return null;
+    },
+    set_ai_cleanup: async ({ on }) => {
+      state.settings.ai_cleanup = on;
+      state.ai_auto_disabled = false;
+      const apply = () => {
+        state.ai_active = on && state.ai_ready && state.mode === 'Normal';
+        state.latency_ms = state.ai_active ? 57.3 : 11.4;
+        emit();
+      };
+      apply();
+      if (on && !state.ai_ready && !state.ai_failed && params.get('loading') !== 'hold') {
+        setTimeout(() => {
+          state.ai_ready = true;
+          apply();
+        }, 1500);
+      }
       return null;
     },
     toggle_bypass: async () => handlers.set_mode({ mode: state.mode === 'Normal' ? 'Off' : 'Normal' }),
