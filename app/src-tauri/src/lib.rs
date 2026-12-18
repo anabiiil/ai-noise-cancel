@@ -111,6 +111,7 @@ pub fn run() {
             commands::set_hotkey,
             commands::set_start_at_login,
             commands::set_keep_running_in_background,
+            commands::set_language,
             commands::ack_first_run,
         ])
         .build(tauri::generate_context!())

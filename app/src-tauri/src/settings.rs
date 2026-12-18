@@ -1,7 +1,7 @@
 use anc_dsp::{Calibration, Mode};
 use anc_engine::DeviceKey;
 use directories::ProjectDirs;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -39,6 +39,38 @@ pub struct Settings {
     /// Closing the window hides it to the tray instead of quitting. Off by
     /// default: the app is meant to run only while it is open.
     pub keep_running_in_background: bool,
+    /// UI and tray language. Arabic in files without it.
+    pub language: Language,
+}
+
+/// The UI language, stored as `"ar"` or `"en"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    Ar,
+    En,
+}
+
+impl Language {
+    /// Strict parse for the `set_language` command: only `"ar"` and `"en"`.
+    pub fn parse(code: &str) -> Option<Self> {
+        match code {
+            "ar" => Some(Self::Ar),
+            "en" => Some(Self::En),
+            _ => None,
+        }
+    }
+}
+
+/// Lenient on load: an unknown or wrongly typed value means Arabic, so a
+/// file from a newer version (or a hand edit) never makes the whole file
+/// unreadable.
+impl<'de> Deserialize<'de> for Language {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(v.as_str().and_then(Self::parse).unwrap_or_default())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,6 +110,7 @@ impl Default for Settings {
             calibrations: Vec::new(),
             ai_cleanup: false,
             keep_running_in_background: false,
+            language: Language::Ar,
         }
     }
 }
@@ -314,6 +347,39 @@ mod tests {
         assert!(s.calibrations.is_empty());
         assert!(!s.ai_cleanup);
         assert!(!s.keep_running_in_background);
+        assert_eq!(s.language, Language::Ar);
+    }
+
+    #[test]
+    fn language_serializes_as_a_short_code() {
+        assert_eq!(serde_json::to_value(Language::Ar).unwrap(), "ar");
+        assert_eq!(serde_json::to_value(Language::En).unwrap(), "en");
+        assert_eq!(Language::parse("en"), Some(Language::En));
+        assert_eq!(Language::parse("ar"), Some(Language::Ar));
+        assert_eq!(Language::parse("fr"), None);
+        assert_eq!(Language::parse("EN"), None);
+        assert_eq!(Language::parse(""), None);
+    }
+
+    #[test]
+    fn language_loads_and_an_unknown_value_falls_back_to_arabic() {
+        let dir = tmp();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"version":1,"language":"en"}"#).unwrap();
+        assert_eq!(load(&path).settings.language, Language::En);
+        // Unknown or wrongly typed: Arabic, and the rest of the file is kept.
+        for bad in [r#""fr""#, "3", "null", r#"{"x":1}"#, r#"["en"]"#] {
+            std::fs::write(
+                &path,
+                format!(r#"{{"version":1,"max_distance_cm":50,"language":{bad}}}"#),
+            )
+            .unwrap();
+            let outcome = load(&path);
+            assert_eq!(outcome.settings.language, Language::Ar, "{bad}");
+            assert_eq!(outcome.settings.max_distance_cm, 50.0, "{bad}");
+            assert!(outcome.save_allowed);
+            assert!(path.exists(), "{bad}: a loadable file must not be renamed");
+        }
     }
 
     #[test]
@@ -389,6 +455,7 @@ mod tests {
             first_run_done: true,
             ai_cleanup: true,
             keep_running_in_background: true,
+            language: Language::En,
             ..Settings::default()
         };
         upsert_calibration(&mut s, key("a", "Mic"), None, cal(-30.0));
@@ -396,6 +463,7 @@ mod tests {
         let back = load(&path).settings;
         assert!(back.ai_cleanup);
         assert!(back.keep_running_in_background);
+        assert_eq!(back.language, Language::En);
         assert_eq!(
             serde_json::to_value(&back).unwrap(),
             serde_json::to_value(&s).unwrap()
@@ -459,6 +527,7 @@ mod tests {
         );
         assert!(!s.keep_running_in_background, "older files quit on close");
         assert!(!s.start_at_login, "a file without it never starts at login");
+        assert_eq!(s.language, Language::Ar, "older files keep Arabic");
         assert!(path.exists(), "a loadable file must not be renamed");
     }
 

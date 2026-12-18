@@ -28,8 +28,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::settings::{
-    self, match_calibration, upsert_calibration, CalibrationMatch, Settings, MAX_GATE_RANGE_DB,
-    MAX_MAX_DISTANCE_CM, MIN_GATE_RANGE_DB, MIN_MAX_DISTANCE_CM,
+    self, match_calibration, upsert_calibration, CalibrationMatch, Language, Settings,
+    MAX_GATE_RANGE_DB, MAX_MAX_DISTANCE_CM, MIN_GATE_RANGE_DB, MIN_MAX_DISTANCE_CM,
 };
 use crate::{hotkey, tray};
 
@@ -107,6 +107,8 @@ pub struct StateSnapshot {
     pub ai_auto_disabled: bool,
     /// The output currently follows the AI path.
     pub ai_active: bool,
+    /// The UI and tray language.
+    pub language: Language,
 }
 
 /// What the engine says about AI cleanup.
@@ -228,7 +230,17 @@ impl AppInner {
             ai_failed: ai.failed,
             ai_auto_disabled: ai.auto_disabled,
             ai_active: ai.active,
+            language: self.settings.language,
         }
+    }
+
+    /// Stores the UI language. `code` must be `"ar"` or `"en"`, else
+    /// `invalid_value` and nothing changes. A failed save is returned after
+    /// the language is applied.
+    pub fn set_language(&mut self, code: &str) -> Result<(), String> {
+        let language = Language::parse(code).ok_or_else(|| "invalid_value".to_string())?;
+        self.settings.language = language;
+        self.save()
     }
 
     /// Stores the AI setting and applies it, ending any auto-disable (on
@@ -1000,6 +1012,17 @@ pub async fn set_keep_running_in_background(app: AppHandle, on: bool) -> Result<
     run_blocking(move || update_settings(&app, |s| s.keep_running_in_background = on)).await
 }
 
+/// Changes the UI language and relabels the tray at once.
+#[tauri::command]
+pub async fn set_language(app: AppHandle, language: String) -> Result<(), String> {
+    run_blocking(move || {
+        let result = shared(&app).lock().set_language(&language);
+        notify(&app);
+        result
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn ack_first_run(app: AppHandle) -> Result<(), String> {
     run_blocking(move || update_settings(&app, |s| s.first_run_done = true)).await
@@ -1248,6 +1271,31 @@ mod tests {
         assert!(settings::load(&path).settings.ai_cleanup);
         assert_eq!(app.set_ai_cleanup(false), Ok(()));
         assert!(!settings::load(&path).settings.ai_cleanup);
+    }
+
+    #[test]
+    fn language_change_is_saved_and_shown_in_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut app = AppInner::new(Settings::default(), true, path.clone());
+        assert_eq!(app.snapshot().language, Language::Ar);
+        assert_eq!(app.set_language("en"), Ok(()));
+        assert_eq!(app.snapshot().language, Language::En);
+        assert_eq!(settings::load(&path).settings.language, Language::En);
+        assert_eq!(app.set_language("ar"), Ok(()));
+        assert_eq!(settings::load(&path).settings.language, Language::Ar);
+    }
+
+    #[test]
+    fn unknown_language_is_refused_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut app = AppInner::new(Settings::default(), true, path.clone());
+        for bad in ["fr", "", "EN", "arabic"] {
+            assert_eq!(app.set_language(bad), Err("invalid_value".into()), "{bad}");
+        }
+        assert_eq!(app.settings.language, Language::Ar);
+        assert!(!path.exists(), "a refused value is not saved");
     }
 
     #[test]
