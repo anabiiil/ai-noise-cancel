@@ -107,7 +107,7 @@
 
   function errMsg(e) {
     const code = errCode(e);
-    return (Object.hasOwn(STR.errors, code) && STR.errors[code]) || STR.errors.unknown;
+    return (Object.prototype.hasOwnProperty.call(STR.errors, code) && STR.errors[code]) || STR.errors.unknown;
   }
 
   // ------------------------------------------------------------------ state
