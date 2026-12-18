@@ -89,7 +89,10 @@ fn quiet_hops_keep_the_model_timeline() {
         *v *= 1e-4;
     }
     let y = run_model(&mut m, &x);
-    assert_eq!(best_lag(&x, &y, 2 * SR, 2 * SR + SR / 2, 4_000), MODEL_LATENCY);
+    assert_eq!(
+        best_lag(&x, &y, 2 * SR, 2 * SR + SR / 2, 4_000),
+        MODEL_LATENCY
+    );
     assert!(y.iter().all(|v| v.is_finite()));
 }
 
@@ -181,13 +184,19 @@ fn worker_output_matches_the_model_and_drop_joins_the_thread() {
     q2.push(&x[..HOP]);
     let t0 = Instant::now();
     while q2.available() < HOP {
-        assert!(t0.elapsed() < Duration::from_secs(5), "second queue not served");
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "second queue not served"
+        );
         std::thread::sleep(Duration::from_micros(200));
     }
 
     let t0 = Instant::now();
     drop(worker);
-    assert!(t0.elapsed() < Duration::from_secs(1), "shutdown took too long");
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "shutdown took too long"
+    );
     // Queues outlive the worker harmlessly.
     q.push(&x[..HOP]);
     assert_eq!(q.available(), 0);
@@ -225,7 +234,11 @@ fn speech_in_noise_report() {
     // Project the output onto the delayed clean speech.
     let s = &speech[..n];
     let o = &y[MODEL_LATENCY..];
-    let dot: f64 = s.iter().zip(o).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum();
+    let dot: f64 = s
+        .iter()
+        .zip(o)
+        .map(|(a, b)| f64::from(*a) * f64::from(*b))
+        .sum();
     let ss: f64 = s.iter().map(|a| f64::from(*a).powi(2)).sum();
     let k = (dot / ss) as f32;
     let resid: Vec<f32> = s.iter().zip(o).map(|(a, b)| b - k * a).collect();

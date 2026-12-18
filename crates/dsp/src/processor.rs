@@ -347,7 +347,11 @@ impl Processor {
 /// DeepFilterNet attenuation limit for noise strength `s` (0..=1): 6 to
 /// 60 dB, and 100 (no limit) at 1.
 pub fn atten_lim_db(s: f32) -> f32 {
-    let s = if s.is_finite() { s.clamp(0.0, 1.0) } else { 0.0 };
+    let s = if s.is_finite() {
+        s.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if s >= 1.0 {
         100.0
     } else {

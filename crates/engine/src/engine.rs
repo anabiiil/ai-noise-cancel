@@ -5,6 +5,9 @@
 //! - the **input callback** runs [`InputPath`]: downmix, fixed-ratio
 //!   resample to 48 kHz, `Processor`, push to the audio ring (and to the
 //!   capture ring while a capture is armed);
+//! - with AI cleanup, the **AI worker** (owned by the engine, see
+//!   [`EnhancerSource`]) runs the model; each stream build gets a fresh
+//!   queue to it, so the model is loaded once per engine;
 //! - the **output callback** runs [`OutputPath`]: pop through a
 //!   drift-corrected async resampler (48 kHz to the device rate), upmix;
 //! - the **supervisor** thread owns the cpal streams (they may be `!Send`),
@@ -23,7 +26,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anc_dsp::{
-    lin_to_db, open_threshold_db, Calibration, MeterSnapshot, Mode, Processor, SAMPLE_RATE,
+    lin_to_db, open_threshold_db, Calibration, Enhancer, EnhancerSource, EnhancerState,
+    MeterSnapshot, Mode, Processor, SAMPLE_RATE,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -65,8 +69,6 @@ const FADE_MS: usize = 2;
 const MAX_RELATIVE_RATIO: f64 = 1.02;
 /// Requested callback length (about 2.7 ms), clamped to the device range.
 const PREFERRED_BLOCK_SECONDS: f64 = 128.0 / 48_000.0;
-/// Processor latency reported while Normal is warming up or fading in.
-const NORMAL_LATENCY: usize = 480;
 /// How often the supervisor checks the callback flags.
 const TICK: Duration = Duration::from_millis(100);
 /// How often the supervisor re-lists devices while one is lost.
@@ -138,6 +140,12 @@ struct Shared {
     meter: SharedMeter,
     /// Set by the watchdog; forces Off until `clear_auto_bypass`.
     bypass: AtomicBool,
+    /// Set by the input callback when the processor turned AI off after
+    /// repeated worker misses; keeps it off until `clear_ai_auto_disable`.
+    ai_disabled: AtomicBool,
+    /// The output currently follows the AI path.
+    ai_active: AtomicBool,
+    ai_misses: AtomicU64,
     /// One-shot "the watchdog tripped" for the supervisor.
     bypass_tripped: AtomicBool,
     input_lost: AtomicBool,
@@ -271,12 +279,14 @@ struct InputPath {
 }
 
 impl InputPath {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         channels: usize,
         pick: Option<usize>,
         rate: u32,
         ring: HeapProd<f32>,
         capture: HeapProd<f32>,
+        enhancer: Option<Box<dyn Enhancer>>,
         params: Arc<SharedParams>,
         shared: Arc<Shared>,
     ) -> Result<Self> {
@@ -303,6 +313,8 @@ impl InputPath {
             }
         };
         shared.in_rate.store(rate, R);
+        let mut processor = Processor::new(MAX_PIECE);
+        processor.set_enhancer(enhancer);
         Ok(Self {
             channels: channels.max(1),
             pick,
@@ -312,7 +324,7 @@ impl InputPath {
             carry: vec![0.0; MAX_PIECE + IN_CHUNK],
             carry_len: 0,
             buf: vec![0.0; buf_len],
-            processor: Processor::new(MAX_PIECE),
+            processor,
             last_generation: u64::MAX,
             cal: None,
             max_distance_cm: 30.0,
@@ -327,9 +339,9 @@ impl InputPath {
         })
     }
 
-    /// Applies changed params and the requested mode. Calibration first:
-    /// `Processor` ignores Normal without one.
-    fn apply_params(&mut self) {
+    /// Applies changed params, the AI setting and the requested mode.
+    /// Calibration first: `Processor` ignores Normal without one.
+    fn apply_params(&mut self, block_48k: usize) {
         if let Some(p) = self.params.snapshot() {
             if p.generation != self.last_generation {
                 self.processor
@@ -341,6 +353,13 @@ impl InputPath {
                 self.max_distance_cm = p.max_distance_cm;
             }
         }
+        let ai_disabled = self.shared.ai_disabled.load(Ordering::Acquire);
+        if !ai_disabled && self.processor.ai_auto_disabled() {
+            self.processor.clear_ai_auto_disable();
+        }
+        self.processor.set_block_hint(block_48k);
+        self.processor
+            .set_ai(self.params.ai_cleanup() && !ai_disabled);
         let wanted = if self.shared.bypass.load(Ordering::Acquire) {
             Mode::Off
         } else {
@@ -357,7 +376,7 @@ impl InputPath {
         self.shared.in_block.store(frames, R);
         let recent_max = self.block_max.update(to_48k(frames, self.rate));
         self.shared.in_block_48k.store(recent_max, R);
-        self.apply_params();
+        self.apply_params(recent_max);
 
         let mut dsp_time = Duration::ZERO;
         let mut sum_sq = 0.0f64;
@@ -400,11 +419,19 @@ impl InputPath {
             self.processor.meter()
         };
         self.shared.meter.store(&meter);
+        // While Normal warms up or fades in, the latency it settles at.
         let latency = match self.processor.latency_samples() {
-            0 if self.processor.mode() == Mode::Normal => NORMAL_LATENCY,
+            0 if self.processor.mode() == Mode::Normal => self.processor.normal_latency_samples(),
             l => l,
         };
         self.shared.proc_latency.store(latency, R);
+        if self.processor.ai_auto_disabled() && !self.shared.ai_disabled.load(Ordering::Acquire) {
+            self.shared.ai_disabled.store(true, Ordering::Release);
+        }
+        self.shared
+            .ai_active
+            .store(self.processor.ai_active(), Ordering::Release);
+        self.shared.ai_misses.store(self.processor.ai_misses(), R);
         self.shared
             .in_pending
             .store(to_48k(self.carry_len, self.rate), R);
@@ -782,25 +809,27 @@ fn build_streams(
     params: &Arc<SharedParams>,
     shared: &Arc<Shared>,
     capture_slot: &Mutex<Option<HeapCons<f32>>>,
+    ai: Option<&Arc<dyn EnhancerSource>>,
 ) -> Result<Streams> {
     let in_dev = find_device(&cfg.input, true)
         .ok_or_else(|| anyhow!("input device not found: {}", cfg.input.name))?;
     let out_dev = find_device(&cfg.output, false)
         .ok_or_else(|| anyhow!("output device not found: {}", cfg.output.name))?;
-    match try_build(cfg, &in_dev, &out_dev, true, params, shared, capture_slot) {
+    let devs = (&in_dev, &out_dev);
+    match try_build(cfg, devs, true, params, shared, capture_slot, ai) {
         Ok(s) => Ok(s),
-        Err(_) => try_build(cfg, &in_dev, &out_dev, false, params, shared, capture_slot),
+        Err(_) => try_build(cfg, devs, false, params, shared, capture_slot, ai),
     }
 }
 
 fn try_build(
     cfg: &EngineConfig,
-    in_dev: &cpal::Device,
-    out_dev: &cpal::Device,
+    (in_dev, out_dev): (&cpal::Device, &cpal::Device),
     small: bool,
     params: &Arc<SharedParams>,
     shared: &Arc<Shared>,
     capture_slot: &Mutex<Option<HeapCons<f32>>>,
+    ai: Option<&Arc<dyn EnhancerSource>>,
 ) -> Result<Streams> {
     let in_cfg = stream_config(in_dev, true, small).context("input")?;
     let out_cfg = stream_config(out_dev, false, small).context("output")?;
@@ -813,6 +842,8 @@ fn try_build(
         in_cfg.sample_rate,
         ring_prod,
         cap_prod,
+        // A fresh queue to the engine's one model.
+        ai.map(|a| a.connect()),
         params.clone(),
         shared.clone(),
     )?;
@@ -867,13 +898,20 @@ struct Supervisor {
     shared: Arc<Shared>,
     status: Arc<Mutex<EngineStatus>>,
     capture_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
+    ai: Option<Arc<dyn EnhancerSource>>,
     streams: Option<Streams>,
     last_poll: Instant,
 }
 
 impl Supervisor {
     fn build(&self) -> Result<Streams> {
-        build_streams(&self.cfg, &self.params, &self.shared, &self.capture_slot)
+        build_streams(
+            &self.cfg,
+            &self.params,
+            &self.shared,
+            &self.capture_slot,
+            self.ai.as_ref(),
+        )
     }
 
     fn status(&self) -> EngineStatus {
@@ -961,6 +999,7 @@ pub struct Engine {
     shared: Arc<Shared>,
     status: Arc<Mutex<EngineStatus>>,
     capture_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
+    ai: Option<Arc<dyn EnhancerSource>>,
     stop_tx: Option<mpsc::Sender<()>>,
     supervisor: Option<JoinHandle<()>>,
 }
@@ -984,6 +1023,16 @@ impl Engine {
     /// Opens both devices and starts streaming. Returns once the streams run,
     /// or with the error that prevented it.
     pub fn start(cfg: EngineConfig, params: Arc<SharedParams>) -> Result<Engine> {
+        Self::start_with_ai(cfg, params, None)
+    }
+
+    /// Like [`start`](Self::start), with an AI enhancer for the AI cleanup
+    /// setting. The engine keeps `ai` (and so its model) for its life.
+    pub fn start_with_ai(
+        cfg: EngineConfig,
+        params: Arc<SharedParams>,
+        ai: Option<Arc<dyn EnhancerSource>>,
+    ) -> Result<Engine> {
         let shared = Arc::new(Shared::default());
         let status = Arc::new(Mutex::new(EngineStatus::Stopped));
         let capture_slot = Arc::new(Mutex::new(None));
@@ -993,6 +1042,7 @@ impl Engine {
             shared: shared.clone(),
             status: status.clone(),
             capture_slot: capture_slot.clone(),
+            ai: ai.clone(),
             streams: None,
             last_poll: Instant::now(),
         };
@@ -1022,6 +1072,7 @@ impl Engine {
                 shared,
                 status,
                 capture_slot,
+                ai,
                 stop_tx: Some(stop_tx),
                 supervisor: Some(handle),
             }),
@@ -1053,7 +1104,8 @@ impl Engine {
 
     /// App-internal latency in ms, from the input callback to the output
     /// callback: ring fill, resampler buffers and delay, and the processor's
-    /// latency (480 samples while Normal is still settling).
+    /// latency (the one Normal settles at while it is still settling; with
+    /// AI active this includes the model and its queue margin).
     pub fn latency_ms(&self) -> f32 {
         let s = &self.shared;
         let samples = s.ring_fill.load(R)
@@ -1138,6 +1190,32 @@ impl Engine {
         }
     }
 
+    /// The AI model's state; `None` when the engine has no enhancer.
+    pub fn ai_state(&self) -> Option<EnhancerState> {
+        self.ai.as_ref().map(|a| a.state())
+    }
+
+    /// The output currently follows the AI path.
+    pub fn ai_active(&self) -> bool {
+        self.shared.ai_active.load(Ordering::Acquire)
+    }
+
+    /// AI was turned off after the worker repeatedly fell behind; it stays
+    /// off until [`clear_ai_auto_disable`](Self::clear_ai_auto_disable).
+    pub fn ai_auto_disabled(&self) -> bool {
+        self.shared.ai_disabled.load(Ordering::Acquire)
+    }
+
+    /// Lets AI run again (when the setting is on).
+    pub fn clear_ai_auto_disable(&self) {
+        self.shared.ai_disabled.store(false, Ordering::Release);
+    }
+
+    /// Worker misses on the current streams.
+    pub fn ai_misses(&self) -> u64 {
+        self.shared.ai_misses.load(R)
+    }
+
     /// Stops the streams and the supervisor.
     pub fn stop(self) {
         drop(self);
@@ -1211,6 +1289,14 @@ mod tests {
 
     /// An input path whose ring consumer is returned separately.
     fn input_rig(channels: usize, rate: u32) -> (Rig, HeapCons<f32>) {
+        input_rig_with(channels, rate, None)
+    }
+
+    fn input_rig_with(
+        channels: usize,
+        rate: u32,
+        enhancer: Option<Box<dyn Enhancer>>,
+    ) -> (Rig, HeapCons<f32>) {
         let params = Arc::new(SharedParams::new());
         let shared = Arc::new(Shared::default());
         let (prod, cons) = HeapRb::<f32>::new(RING_CAPACITY).split();
@@ -1221,6 +1307,7 @@ mod tests {
             rate,
             prod,
             cap_prod,
+            enhancer,
             params.clone(),
             shared.clone(),
         )
@@ -1574,7 +1661,7 @@ mod tests {
         let t60 = rig.shared.meter.snapshot().threshold_db;
         assert!(t60 < t30 - 5.0, "threshold {t30} -> {t60}");
         // While Normal is settling the latency reports the full 480.
-        assert_eq!(rig.shared.proc_latency.load(R), NORMAL_LATENCY);
+        assert_eq!(rig.shared.proc_latency.load(R), 480);
         rig.params.set_mode(Mode::Off);
         rig.input.process(&block);
         assert_eq!(rig.input.processor.mode(), Mode::Off);
@@ -1668,6 +1755,190 @@ mod tests {
         COUNTING.with(|c| c.set(false));
         assert_eq!(ALLOCS.with(|a| a.get()), 0, "callbacks allocated");
         assert_eq!(rig.input.processor.mode(), Mode::Normal);
+    }
+
+    /// Identity "model" with the DFN latency that processes every full hop
+    /// at once inside `push`, unless stalled.
+    struct InstantFake {
+        raw: Vec<f32>,
+        line: std::collections::VecDeque<f32>,
+        out: std::collections::VecDeque<f32>,
+        stalled: Arc<AtomicBool>,
+    }
+
+    impl InstantFake {
+        fn new() -> (Self, Arc<AtomicBool>) {
+            let stalled = Arc::new(AtomicBool::new(false));
+            (
+                Self {
+                    raw: Vec::new(),
+                    line: std::iter::repeat_n(0.0, 1440).collect(),
+                    out: Default::default(),
+                    stalled: stalled.clone(),
+                },
+                stalled,
+            )
+        }
+    }
+
+    impl Enhancer for InstantFake {
+        fn hop(&self) -> usize {
+            480
+        }
+        fn latency_samples(&self) -> usize {
+            1440
+        }
+        fn request(&mut self) {}
+        fn state(&self) -> EnhancerState {
+            EnhancerState::Ready
+        }
+        fn set_atten_lim_db(&mut self, _: f32) {}
+        fn push(&mut self, raw: &[f32]) -> usize {
+            self.raw.extend_from_slice(raw);
+            if !self.stalled.load(R) {
+                while self.raw.len() >= 480 {
+                    for x in self.raw.drain(..480) {
+                        self.line.push_back(x);
+                        self.out.push_back(self.line.pop_front().unwrap());
+                    }
+                }
+            }
+            raw.len()
+        }
+        fn available(&self) -> usize {
+            self.out.len()
+        }
+        fn pop(&mut self, out: &mut [f32]) -> usize {
+            let n = out.len().min(self.out.len());
+            for o in &mut out[..n] {
+                *o = self.out.pop_front().unwrap();
+            }
+            n
+        }
+        fn skip(&mut self, n: usize) -> usize {
+            let n = n.min(self.out.len());
+            self.out.drain(..n);
+            n
+        }
+    }
+
+    #[test]
+    fn ai_latency_and_auto_disable_reach_the_shared_state() {
+        let (fake, stalled) = InstantFake::new();
+        let (mut rig, mut ring) = input_rig_with(1, 48_000, Some(Box::new(fake)));
+        rig.params.set_calibration(Some(CAL));
+        rig.params.set_ai_cleanup(true);
+        rig.params.set_mode(Mode::Normal);
+        let mut block = [0.0f32; 128];
+        let mut sink = [0.0f32; 4096];
+        let mut run = |rig: &mut Rig, n: usize, start: usize| {
+            for i in 0..n {
+                sine(300.0, 48_000, start + i * 128, &mut block);
+                rig.input.process(&block);
+                while ring.pop_slice(&mut sink) > 0 {}
+            }
+        };
+        // While settling, the latency Normal will have with AI.
+        run(&mut rig, 1, 0);
+        let ai_lat = 128 + 48 + 2 * 480 - 1 + 1440;
+        assert_eq!(rig.shared.proc_latency.load(R), ai_lat);
+        run(&mut rig, 100, 128);
+        assert!(rig.input.processor.ai_active());
+        assert!(rig.shared.ai_active.load(R));
+        assert_eq!(rig.shared.proc_latency.load(R), ai_lat);
+
+        // A stalled worker: AI goes off, latched in the shared state, and
+        // classic Normal continues.
+        stalled.store(true, R);
+        run(&mut rig, 100, 101 * 128);
+        assert!(rig.shared.ai_disabled.load(R));
+        assert!(!rig.shared.ai_active.load(R));
+        assert!(rig.shared.ai_misses.load(R) >= 1);
+        assert_eq!(rig.input.processor.mode(), Mode::Normal);
+        assert_eq!(rig.shared.proc_latency.load(R), 480);
+        // The setting is untouched; the latch keeps AI off.
+        assert!(rig.params.ai_cleanup());
+        stalled.store(false, R);
+        run(&mut rig, 100, 201 * 128);
+        assert!(!rig.input.processor.ai_active());
+
+        // Clearing the latch brings it back.
+        rig.shared.ai_disabled.store(false, R);
+        run(&mut rig, 100, 301 * 128);
+        assert!(!rig.input.processor.ai_auto_disabled());
+        assert!(rig.shared.ai_active.load(R));
+        // And the setting turns it off.
+        rig.params.set_ai_cleanup(false);
+        run(&mut rig, 20, 401 * 128);
+        assert!(!rig.shared.ai_active.load(R));
+        assert_eq!(rig.shared.proc_latency.load(R), 480);
+    }
+
+    /// The real model on its worker thread, fed at the pace of a 10 ms
+    /// 44.1 kHz device: the callbacks still never allocate, and the worker
+    /// keeps up.
+    #[test]
+    fn callbacks_do_not_allocate_with_ai_on() {
+        let worker = anc_ai::AiWorker::spawn().unwrap();
+        let (mut rig, ring) = input_rig_with(2, 44_100, Some(worker.connect()));
+        let shared = rig.shared.clone();
+        let mut out = OutputPath::new(2, 44_100, ring, shared.clone()).unwrap();
+        rig.params.set_calibration(Some(CAL));
+        rig.params.set_ai_cleanup(true);
+        rig.params.set_mode(Mode::Normal);
+        rig.shared.capture_armed.store(true, R);
+        let mut mono = vec![0.0; 441];
+        let mut stereo = vec![0.0; 882];
+        let mut data = vec![0.0; 882];
+        let mut run = |rig: &mut Rig, out: &mut OutputPath, i: usize| {
+            sine(440.0, 44_100, i * 441, &mut mono);
+            upmix(&mono, 2, &mut stereo);
+            rig.input.process(&stereo);
+            out.render(&mut data);
+            let mut sink = [0.0f32; 1024];
+            while rig.capture.pop_slice(&mut sink) > 0 {}
+        };
+        // The first callback asks for the model; wait for it to load.
+        run(&mut rig, &mut out, 0);
+        let t0 = Instant::now();
+        while worker.state() != EnhancerState::Ready {
+            assert!(t0.elapsed() < Duration::from_secs(30), "model never loaded");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pace = Duration::from_millis(10);
+        let mut next = Instant::now();
+        let mut paced = |rig: &mut Rig, out: &mut OutputPath, i: usize| {
+            run(rig, out, i);
+            next += pace;
+            if let Some(d) = next.checked_duration_since(Instant::now()) {
+                std::thread::sleep(d);
+            }
+        };
+        for i in 1..50 {
+            paced(&mut rig, &mut out, i);
+        }
+        assert!(rig.input.processor.ai_active(), "AI not running");
+        for i in 50..300 {
+            COUNTING.with(|c| c.set(true));
+            run(&mut rig, &mut out, i);
+            rig.params.mode();
+            COUNTING.with(|c| c.set(false));
+            next += pace;
+            if let Some(d) = next.checked_duration_since(Instant::now()) {
+                std::thread::sleep(d);
+            }
+        }
+        COUNTING.with(|c| c.set(false));
+        assert_eq!(ALLOCS.with(|a| a.get()), 0, "callbacks allocated");
+        assert!(rig.input.processor.ai_active(), "AI stopped");
+        assert_eq!(rig.input.processor.ai_misses(), 0, "the worker fell behind");
+        assert!(!rig.shared.ai_disabled.load(R));
+        let stats = worker.stats();
+        eprintln!(
+            "worker: {} hops, avg {:.3} ms, max {:.3} ms",
+            stats.hops, stats.avg_ms, stats.max_ms
+        );
+        drop(rig);
     }
 
     /// Needs real devices and mic permission; run with `--ignored` and

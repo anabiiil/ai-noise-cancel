@@ -50,12 +50,14 @@ pub struct ParamsSnapshot {
 /// applied.
 ///
 /// `mode` is a standalone atomic outside the seqlock, so the audio thread's
-/// watchdog can write `Mode::Off` without locking.
+/// watchdog can write `Mode::Off` without locking. `ai_cleanup` is one too:
+/// a lone flag that needs no consistency with the group.
 ///
 /// [`snapshot`]: Self::snapshot
 #[derive(Debug)]
 pub struct SharedParams {
     mode: AtomicU8,
+    ai_cleanup: AtomicBool,
     writer: Mutex<()>,
     generation: AtomicU64,
     max_distance_cm: AtomicF32,
@@ -81,6 +83,7 @@ impl SharedParams {
     pub fn new() -> Self {
         Self {
             mode: AtomicU8::new(0),
+            ai_cleanup: AtomicBool::new(false),
             writer: Mutex::new(()),
             generation: AtomicU64::new(0),
             max_distance_cm: AtomicF32::new(30.0),
@@ -147,6 +150,15 @@ impl SharedParams {
     pub fn set_mode(&self, mode: Mode) {
         self.mode
             .store(if mode == Mode::Normal { 1 } else { 0 }, Ordering::Release);
+    }
+
+    /// The AI cleanup setting (applies in Normal once the model is ready).
+    pub fn ai_cleanup(&self) -> bool {
+        self.ai_cleanup.load(Ordering::Acquire)
+    }
+    /// Lock-free.
+    pub fn set_ai_cleanup(&self, on: bool) {
+        self.ai_cleanup.store(on, Ordering::Release);
     }
 
     pub fn set_max_distance_cm(&self, v: f32) {
@@ -344,6 +356,15 @@ mod tests {
     fn mode_does_not_touch_generation() {
         let p = SharedParams::new();
         p.set_mode(Mode::Normal);
+        assert_eq!(p.generation(), 0);
+    }
+
+    #[test]
+    fn ai_cleanup_defaults_off_and_stays_outside_the_seqlock() {
+        let p = SharedParams::new();
+        assert!(!p.ai_cleanup());
+        p.set_ai_cleanup(true);
+        assert!(p.ai_cleanup());
         assert_eq!(p.generation(), 0);
     }
 
