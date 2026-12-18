@@ -7,6 +7,10 @@
 //! 1:1. Parameters reach it through atomics. A new queue
 //! ([`EnhancerSource::connect`], e.g. after the audio streams are rebuilt)
 //! replaces the old one; the model and its state are kept.
+//!
+//! The worker raises its own priority (best effort): user-interactive QoS on
+//! macOS, MMCSS "Pro Audio" (or time-critical priority) on Windows, so that
+//! ordinary CPU load does not delay a hop past the queue margin.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -61,18 +65,35 @@ pub struct WorkerStats {
     pub max_ms: f32,
 }
 
+/// Raw samples queued and processed on one queue.
+#[derive(Default)]
+struct Counters {
+    pushed: AtomicU64,
+    done: AtomicU64,
+}
+
 /// Worker side of a queue.
 struct Link {
     raw: HeapCons<f32>,
     enh: HeapProd<f32>,
+    counters: Arc<Counters>,
 }
 
-/// Owns the worker thread; dropping it stops and joins the thread.
+/// How long dropping the worker waits for its thread before detaching it
+/// (a hop or a load that hangs must not block a device change or quitting).
+const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Owns the worker thread; dropping it stops the thread and joins it (or
+/// detaches it after [`JOIN_TIMEOUT`]).
 pub struct AiWorker {
     shared: Arc<Shared>,
     links: Mutex<Sender<Link>>,
+    /// Counters of the newest queue, for [`wait_idle`](Self::wait_idle).
+    current: Mutex<Option<Arc<Counters>>>,
     thread: Thread,
     handle: Option<JoinHandle<()>>,
+    /// Disconnects when the thread exits.
+    exited: Mutex<Receiver<()>>,
 }
 
 impl AiWorker {
@@ -88,19 +109,54 @@ impl AiWorker {
             max_ns: AtomicU64::new(0),
         });
         let (tx, rx) = mpsc::channel();
+        let (exit_tx, exited) = mpsc::channel::<()>();
         let handle = std::thread::Builder::new()
             .name("anc-ai".into())
             .spawn({
                 let shared = shared.clone();
-                move || run(&shared, &rx)
+                move || {
+                    let _exit = exit_tx;
+                    if let Err(e) = raise_priority() {
+                        eprintln!("AI worker runs at normal priority: {e}");
+                    }
+                    run(&shared, &rx)
+                }
             })
             .context("cannot start the AI worker thread")?;
         Ok(Self {
             shared,
             links: Mutex::new(tx),
+            current: Mutex::new(None),
             thread: handle.thread().clone(),
             handle: Some(handle),
+            exited: Mutex::new(exited),
         })
+    }
+
+    /// Waits until the worker has processed every complete hop pushed to
+    /// the newest queue (or the model is not running). For tests and
+    /// offline use; false on timeout.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let t0 = Instant::now();
+        let counters = self
+            .current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(c) = counters else {
+            return true;
+        };
+        loop {
+            let due = c.pushed.load(Ordering::Acquire) / HOP as u64 * HOP as u64;
+            if c.done.load(Ordering::Acquire) >= due || self.state() != EnhancerState::Ready {
+                return true;
+            }
+            if t0.elapsed() >= timeout {
+                return false;
+            }
+            self.thread.unpark();
+            std::thread::sleep(Duration::from_micros(100));
+        }
     }
 
     pub fn stats(&self) -> WorkerStats {
@@ -123,9 +179,12 @@ impl EnhancerSource for AiWorker {
     fn connect(&self) -> Box<dyn Enhancer> {
         let (raw_prod, raw_cons) = HeapRb::<f32>::new(RING).split();
         let (enh_prod, enh_cons) = HeapRb::<f32>::new(RING).split();
+        let counters = Arc::new(Counters::default());
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(counters.clone());
         let link = Link {
             raw: raw_cons,
             enh: enh_prod,
+            counters: counters.clone(),
         };
         // The thread outlives every sender use; a send error means it has
         // exited, and the queue then simply never fills.
@@ -140,6 +199,7 @@ impl EnhancerSource for AiWorker {
             enh: enh_cons,
             shared: self.shared.clone(),
             thread: self.thread.clone(),
+            counters,
         })
     }
 
@@ -153,7 +213,15 @@ impl Drop for AiWorker {
         self.shared.stop.store(true, Ordering::Release);
         self.thread.unpark();
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let exited = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+            match exited.recv_timeout(JOIN_TIMEOUT) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    eprintln!("AI worker did not stop in time; left to finish on its own");
+                }
+                _ => {
+                    let _ = h.join();
+                }
+            }
         }
     }
 }
@@ -200,7 +268,21 @@ fn run(shared: &Shared, links: &Receiver<Link>) {
                     shared.state.store(FAILED, Ordering::Release);
                     break;
                 }
+                // A non-finite output means the model state is poisoned: the
+                // hop is dropped (the callback falls back for it) and the
+                // model is retired.
+                if !hop_out.iter().all(|x| x.is_finite()) {
+                    eprintln!("AI cleanup stopped: the model produced a non-finite sample");
+                    shared.state.store(FAILED, Ordering::Release);
+                    break;
+                }
+                for x in &mut hop_out {
+                    if x.abs() < 1e-30 {
+                        *x = 0.0;
+                    }
+                }
                 l.enh.push_slice(&hop_out);
+                l.counters.done.fetch_add(HOP as u64, Ordering::Release);
                 shared.hops.fetch_add(1, Ordering::Relaxed);
                 shared.busy_ns.fetch_add(ns, Ordering::Relaxed);
                 shared.max_ns.fetch_max(ns, Ordering::Relaxed);
@@ -219,6 +301,7 @@ struct WorkerQueue {
     enh: HeapCons<f32>,
     shared: Arc<Shared>,
     thread: Thread,
+    counters: Arc<Counters>,
 }
 
 impl Enhancer for WorkerQueue {
@@ -245,8 +328,11 @@ impl Enhancer for WorkerQueue {
     }
 
     fn push(&mut self, raw: &[f32]) -> usize {
+        let before = self.raw.occupied_len() / HOP;
         let n = self.raw.push_slice(raw);
-        if self.raw.occupied_len() >= HOP {
+        self.counters.pushed.fetch_add(n as u64, Ordering::Release);
+        // Wake the worker only when a hop has just completed.
+        if self.raw.occupied_len() / HOP > before {
             self.thread.unpark();
         }
         n
@@ -350,4 +436,58 @@ impl Enhancer for InlineEnhancer {
         self.taken += n as u64;
         n
     }
+}
+
+/// Raises the calling thread's scheduling priority for real-time work.
+#[cfg(target_os = "macos")]
+fn raise_priority() -> std::result::Result<(), String> {
+    extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    // SAFETY: plain FFI call on the current thread with valid arguments.
+    let r = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(format!("pthread_set_qos_class_self_np returned {r}"))
+    }
+}
+
+/// Raises the calling thread's scheduling priority for real-time work.
+#[cfg(windows)]
+fn raise_priority() -> std::result::Result<(), String> {
+    use std::ffi::c_void;
+    #[link(name = "avrt")]
+    extern "system" {
+        fn AvSetMmThreadCharacteristicsW(
+            task_name: *const u16,
+            task_index: *mut u32,
+        ) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+    }
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+    let mut index = 0u32;
+    // SAFETY: `task` is a NUL-terminated UTF-16 string that outlives the
+    // call; `index` is a valid out pointer.
+    let mmcss = unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index) };
+    if !mmcss.is_null() {
+        return Ok(());
+    }
+    // SAFETY: the pseudo-handle of the current thread is always valid.
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } != 0 {
+        Ok(())
+    } else {
+        Err("neither MMCSS nor SetThreadPriority was accepted".into())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn raise_priority() -> std::result::Result<(), String> {
+    Ok(())
 }
