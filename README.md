@@ -95,12 +95,23 @@ cargo tauri build
 
 ### ملحوظة عن الفحص من macOS
 
-الـ crate الخاص بـ Tauri (`ai-noise-cancel`) **مش** ممكن يتفحص cross-target من macOS. اللي بيتفحص من macOS لـ Windows هو `anc-dsp` و`anc-engine` و`anc-cli` بس:
+الـ crate الخاص بـ Tauri (`ai-noise-cancel`) **مش** ممكن يتفحص cross-target من macOS. اللي بيتفحص من macOS لـ Windows هو `anc-dsp` و`anc-engine` و`anc-cli` و`anc-ai` بس:
 
 ```bash
 rustup target add x86_64-pc-windows-msvc
-cargo check --target x86_64-pc-windows-msvc -p anc-dsp -p anc-engine -p anc-cli
+cargo check --target x86_64-pc-windows-msvc -p anc-dsp -p anc-engine
 ```
+
+`anc-ai` و`anc-cli` بيعتمدوا على `tract-linalg`، والـ build script بتاعه بيعمل archive لكود assembly بـ `lib.exe` بتاع MSVC، واللي مش موجود على macOS. الفحص مش بيعمل link، فأي أداة بتعمل ملف الـ `-out:` وخلاص بتكفي:
+
+```bash
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in /OUT:*|/out:*|-out:*) : > "${a#*:}";; esac; done\n' > /tmp/fake-lib.sh
+chmod +x /tmp/fake-lib.sh
+AR_x86_64_pc_windows_msvc=/tmp/fake-lib.sh CC_x86_64_pc_windows_msvc=clang \
+  cargo check --target x86_64-pc-windows-msvc -p anc-dsp -p anc-engine -p anc-cli -p anc-ai
+```
+
+على Windows نفسه محتاج `ml64.exe` و`lib.exe`، وهمّا جايين مع Visual Studio Build Tools (workload الـ C++).
 
 ## الاستخدام في برامج المكالمات
 
